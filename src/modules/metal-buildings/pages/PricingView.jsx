@@ -30,6 +30,7 @@ import {
   deleteRegionPanelPriceMatrix,
   loadColorGroups,
   loadColorOptions,
+  loadColorCategories,
   upsertColorGroup,
   deleteColorGroup,
   upsertColorOption,
@@ -70,15 +71,6 @@ function roofStyleOptions(currentValue) {
   const current = String(currentValue ?? "").trim();
   if (current && !options.includes(current)) options.push(current);
   return options;
-}
-
-function formatRegionNames(regions, regionIds) {
-  const selected = new Set(regionIds ?? []);
-  if (selected.size === 0) return "All regions";
-  return regions
-    .filter((r) => selected.has(r.region_id))
-    .map((r) => `${r.name} (${r.state_code})`)
-    .join(", ");
 }
 
 function formatRegionCodes(regions, regionIds) {
@@ -285,6 +277,28 @@ function FeatureDetail({ feature, styles, regions, legTypes, framings, categorie
   // The DB row currently ships the legacy spelling "Leg Heigt".
   const normFeatureName = feature?.name?.toLowerCase().replace(/\s+/g, " ").trim();
   const isLegHeightFeature = ["leg height", "base structure leg height", "building leg height", "base structure leg", "attached lean leg"].includes(normFeatureName);
+  // Leg types per leg-height feature — in the table, add/edit and filters:
+  //   Attached Lean Leg      → "Lean Leg - Standard / Double / Ladder" only
+  //   Base Structure Leg (+ the other base leg-height names) → the non-lean
+  //   types only (Standard / Double-legs / Ladder-legs)
+  // Wall pricing (PANEL) scope: Attached Lean Wall → "Lean - …" panel types
+  // (+ Custom); Base Structure Wall → the non-lean types. Others → all.
+  const panelScope = normFeatureName === "attached lean wall" ? "lean"
+    : normFeatureName === "base structure wall" ? "base"
+    : null;
+  const isLeanLegFeature = normFeatureName === "attached lean leg";
+  const isBaseLegFeature = isLegHeightFeature && !isLeanLegFeature;
+  const featureLegTypes = useMemo(() => {
+    const isLean = (lt) => /^lean leg\b/i.test(String(lt.name ?? "").trim());
+    if (isLeanLegFeature) return (legTypes ?? []).filter(isLean);
+    if (isBaseLegFeature) return (legTypes ?? []).filter((lt) => !isLean(lt));
+    return legTypes ?? [];
+  }, [isLeanLegFeature, isBaseLegFeature, legTypes]);
+  const featureLegPrices = useMemo(() => {
+    if (!isLeanLegFeature && !isBaseLegFeature) return matrixPrices;
+    const ids = new Set(featureLegTypes.map((lt) => lt.leg_type_id));
+    return matrixPrices.filter((p) => ids.has(p.leg_type_id));
+  }, [isLeanLegFeature, isBaseLegFeature, featureLegTypes, matrixPrices]);
   const isRollupDoorFeature = normFeatureName === "rollup door" || normFeatureName === "garage door";
   const isDoorFeature = normFeatureName === "door" || normFeatureName === "walk-in door";
   const isRoofPitchFeature = feature?.render_key === "roof_pitch";
@@ -477,18 +491,18 @@ function FeatureDetail({ feature, styles, regions, legTypes, framings, categorie
               <RoofStyleMatrixEditor featureId={feature.feature_id} prices={matrixPrices} styles={styles} regions={regions} onRefresh={async () => setMatrixPrices(await loadMatrixPrices(feature.feature_id))} />
             )}
             {feature.pricing_type === "MATRIX" && isLegHeightFeature && (
-              <LegHeightMatrixEditor featureId={feature.feature_id} prices={matrixPrices} legTypes={legTypes} regions={regions} onRefresh={async () => setMatrixPrices(await loadLegHeightPrices(feature.feature_id))} />
+              <LegHeightMatrixEditor featureId={feature.feature_id} prices={featureLegPrices} legTypes={featureLegTypes} regions={regions} onRefresh={async () => setMatrixPrices(await loadLegHeightPrices(feature.feature_id))} />
             )}
             {feature.pricing_type === "MATRIX" && !isRoofStyleFeature && !isLegHeightFeature && (
               <MatrixEditor featureId={feature.feature_id} prices={matrixPrices} styles={styles} regions={regions} framings={framings} isLeanFeature={isLeanFeature} onRefresh={async () => setMatrixPrices(await loadMatrixPrices(feature.feature_id))} />
             )}
-            {feature.pricing_type === "PANEL" && <PanelEditor featureId={feature.feature_id} panelPricing={panelPricing} regions={regions} onRefresh={async () => setPanelPricing(await loadPanelPricing(feature.feature_id))} />}
+            {feature.pricing_type === "PANEL" && <PanelEditor featureId={feature.feature_id} panelPricing={panelPricing} regions={regions} panelScope={panelScope} onRefresh={async () => setPanelPricing(await loadPanelPricing(feature.feature_id))} />}
             {feature.pricing_type === "RATE" && <RateEditor featureId={feature.feature_id} rates={rates} onRefresh={async () => setRates(await loadRates(feature.feature_id))} />}
             {feature.pricing_type === "COLOR" && <ColorEditor featureId={feature.feature_id} groups={colorGroups} onRefresh={async () => setColorGroups(await loadColorGroups(feature.feature_id))} />}
             {feature.pricing_type === "PER_ITEM" && <DoorWindowEditor featureId={feature.feature_id} items={doorWindowItems} regions={regions} onRefresh={async () => setDoorWindowItems(await loadDoorWindowItems(feature.feature_id))} />}
             {isRollupDoorFeature && <DoorWindowEditor featureId={feature.feature_id} items={doorWindowItems} regions={regions} fixedType="rollup_door" onRefresh={async () => setDoorWindowItems(await loadDoorWindowItemsByType("rollup_door"))} />}
-            {isDoorFeature && <DoorWindowEditor featureId={feature.feature_id} items={doorWindowItems} regions={regions} fixedType="door" onRefresh={async () => setDoorWindowItems(await loadDoorWindowItemsByType("door"))} />}
-            {!["MATRIX", "PANEL", "RATE", "COLOR", "PER_ITEM"].includes(feature.pricing_type) && !isRollupDoorFeature && !isDoorFeature && <OptionsEditor featureId={feature.feature_id} options={options} isMultiplier={isRoofPitchFeature || isRoofOverhangFeature} allowedDimensions={(isInstallationSurfaceFeature || isConcreteSealantFeature || isInsulationMaterialFeature || isColoredScrewsFeature || isFrameGaugeFeature || isOtherFeesFeature || isTrussesFeature || isGutterDownspoutFeature) ? [] : isRoofOverhangFeature ? ["width", "length"] : isWindowFeature ? ["width", "height"] : isCustomFrameoutFeature ? ["width", "height"] : isAnchorPackageFeature ? ["width", "length"] : undefined} singleValueDimensions={(isWindowFeature || isCustomFrameoutFeature) ? ["width", "height"] : []} regions={regions} enableRegions={isCustomFrameoutFeature || isConnectionFeeFeature || isOtherFeesFeature || isPanelFeature} regionPredicate={isOtherFeesFeature ? (o) => /connection/i.test(String(o?.name ?? "")) : null} dimensionsBeforePrice={isCustomFrameoutFeature} hideName={isAnchorPackageFeature} featureName={feature.name} onRefresh={async () => setOptions(await loadOptions(feature.feature_id))} />}
+            {isDoorFeature && <DoorWindowEditor featureId={feature.feature_id} items={doorWindowItems} regions={regions} fixedType="door" hideSortColumn onRefresh={async () => setDoorWindowItems(await loadDoorWindowItemsByType("door"))} />}
+            {!["MATRIX", "PANEL", "RATE", "COLOR", "PER_ITEM"].includes(feature.pricing_type) && !isRollupDoorFeature && !isDoorFeature && <OptionsEditor featureId={feature.feature_id} options={options} isMultiplier={isRoofPitchFeature || isRoofOverhangFeature} allowedDimensions={(isInstallationSurfaceFeature || isConcreteSealantFeature || isInsulationMaterialFeature || isColoredScrewsFeature || isFrameGaugeFeature || isOtherFeesFeature || isTrussesFeature || isGutterDownspoutFeature) ? [] : isRoofOverhangFeature ? ["width", "length"] : isWindowFeature ? ["width", "height"] : normFeatureName === "custom frameout" ? ["width", "length", "height"] : isCustomFrameoutFeature ? ["width", "height"] : isAnchorPackageFeature ? ["width", "length"] : undefined} singleValueDimensions={(isWindowFeature || (isCustomFrameoutFeature && normFeatureName !== "custom frameout")) ? ["width", "height"] : []} regions={regions} enableRegions={isCustomFrameoutFeature || isConnectionFeeFeature || isOtherFeesFeature || isPanelFeature || isWindowFeature} regionPredicate={isOtherFeesFeature ? (o) => /connection/i.test(String(o?.name ?? "")) : null} dimensionsBeforePrice={isCustomFrameoutFeature} nameLabel={normFeatureName === "custom frameout" ? "Width Tag" : "Option Name"} showWallLocation={normFeatureName === "custom frameout"} hideName={isAnchorPackageFeature} featureName={feature.name} onRefresh={async () => setOptions(await loadOptions(feature.feature_id))} />}
           </>
         )}
       </div>
@@ -532,7 +546,7 @@ function RoofStyleMatrixTable({ featureId, prices, regions, onRefresh }) {
   const [viewRow, setViewRow] = useState(null);
 
   const [addForm, setAddForm] = useState({
-    roof_stye: "",
+    roof_stye: ROOF_STYLE_OPTIONS[0],
     width: "", length: "", width_max: "", length_max: "", base_price: "", selectedRegionIds: [],
   });
   const [editForm, setEditForm] = useState({
@@ -598,7 +612,7 @@ function RoofStyleMatrixTable({ featureId, prices, regions, onRefresh }) {
 
       toastSuccess("Price added");
       setAddForm({
-        roof_stye: "",
+        roof_stye: ROOF_STYLE_OPTIONS[0],
         width: "", length: "", width_max: "", length_max: "", base_price: "", selectedRegionIds: [],
       });
       setAddOpen(false);
@@ -780,8 +794,17 @@ function RoofStyleMatrixTable({ featureId, prices, regions, onRefresh }) {
     { key: "delete-price", label: "Delete", type: "danger", icon: "trash", visible: (r) => editingId !== r.matrix_price_id, confirm: true, confirmMessage: (r) => `Delete roof style row "${roofStyleRowLabel(r)}"? This cannot be undone.`, onClick: (r) => handleDelete(r), disabled: saving },
   ], [editingId, saving, handleStartEdit, handleSave, handleCancel, handleDelete]);
 
+  // Range text for the filters only (hyphen, so typing "0-12" or "36" matches).
+  const roofStyleRows = useMemo(() => prices.map((row) => ({
+    ...row,
+    width_range: `${row.width ?? ""}-${row.width_max ?? ""}`,
+    length_range: `${row.length ?? ""}-${row.length_max ?? ""}`,
+  })), [prices]);
+
   const filterConfig = useMemo(() => createFilterConfig([
     { key: "roof_stye", label: "Roof Style", type: TABLE_FILTER_TYPES.SELECT, options: ROOF_STYLE_OPTIONS.map((value) => ({ label: value, value })) },
+    { key: "width_range", label: "Width Range", type: TABLE_FILTER_TYPES.TEXT },
+    { key: "length_range", label: "Length Range", type: TABLE_FILTER_TYPES.TEXT },
     { key: "base_price", label: "Base Price", type: TABLE_FILTER_TYPES.TEXT },
   ]), []);
 
@@ -790,7 +813,7 @@ function RoofStyleMatrixTable({ featureId, prices, regions, onRefresh }) {
       
       <TableZ
         columns={roofStyleColumns}
-        data={prices}
+        data={roofStyleRows}
         rowIdKey="matrix_price_id"
         actions={roofStyleActions}
         filterConfig={filterConfig}
@@ -862,7 +885,7 @@ function RoofStyleMatrixTable({ featureId, prices, regions, onRefresh }) {
                       }));
                     }}
                   />
-                  <span className="form-check-label">{r.name} ({r.state_code})</span>
+                  <span className="form-check-label">{r.state_code}</span>
                 </label>
               ))}
             </div>
@@ -881,7 +904,7 @@ function RoofStyleMatrixTable({ featureId, prices, regions, onRefresh }) {
           { label: "Width", value: `${viewRow.width ?? "—"} – ${viewRow.width_max ?? "—"}` },
           { label: "Length", value: `${viewRow.length ?? "—"} – ${viewRow.length_max ?? "—"}` },
           { label: "Base Price", value: formatCurrency(viewRow.base_price) },
-          { label: "Regions", value: formatRegionNames(regions, regionSelections[viewRow.matrix_price_id] ?? originalRegionRef.current[String(viewRow.matrix_price_id)] ?? []), full: true },
+          { label: "Regions", value: formatRegionCodes(regions, regionSelections[viewRow.matrix_price_id] ?? originalRegionRef.current[String(viewRow.matrix_price_id)] ?? []), full: true },
         ] : []}
       />
 
@@ -1253,7 +1276,7 @@ return (
           { label: "Leg Type", value: legTypes.find((lt) => lt.leg_type_id === viewRow.leg_type_id)?.name ?? viewRow.leg_type_id ?? "—" },
           { label: "Leg Height", value: viewRow.leg_height != null ? `${viewRow.leg_height}'` : "—" },
           { label: "Price", value: formatCurrency(viewRow.price) },
-          { label: "Regions", value: formatRegionNames(regions, regionSelections[viewRow.leg_matrix_id] ?? originalRegionRef.current[String(viewRow.leg_matrix_id)] ?? []), full: true },
+          { label: "Regions", value: formatRegionCodes(regions, regionSelections[viewRow.leg_matrix_id] ?? originalRegionRef.current[String(viewRow.leg_matrix_id)] ?? []), full: true },
         ] : []}
       />
 
@@ -1311,8 +1334,8 @@ function MatrixTable({ featureId, prices, styles, regions, framings, onRefresh, 
   const handleAdd = useCallback(async () => {
     const base_price = parseFloat(parseCurrencyInput(addForm.base_price));
     if (isNaN(base_price) || base_price <= 0) { toastError("Base Price is required"); return; }
-    // Lean rows are keyed by Roof Style (roof_stye); other rows by Style.
-    if (isLeanFeature ? !addForm.roof_stye.trim() : !addForm.style_id) { toastError(isLeanFeature ? "Roof Style is required" : "Style is required"); return; }
+    // Lean rows are keyed by Roof Style (required); Style is optional for other rows.
+    if (isLeanFeature && !addForm.roof_stye.trim()) { toastError("Roof Style is required"); return; }
 
     setSaving(true);
     try {
@@ -1320,7 +1343,7 @@ function MatrixTable({ featureId, prices, styles, regions, framings, onRefresh, 
         feature_id: featureId,
         ...(isLeanFeature
           ? { style_id: null, roof_stye: addForm.roof_stye.trim() }
-          : { style_id: parseInt(addForm.style_id) }),
+          : { style_id: addForm.style_id ? parseInt(addForm.style_id) : null, roof_stye: addForm.roof_stye.trim() || null }),
         width: addForm.width ? parseInt(addForm.width) : null,
         length: addForm.length ? parseInt(addForm.length) : null,
         height: addForm.height ? parseInt(addForm.height) : null,
@@ -1369,8 +1392,8 @@ function MatrixTable({ featureId, prices, styles, regions, framings, onRefresh, 
   const handleSave = useCallback(async () => {
     const base_price = parseFloat(parseCurrencyInput(editForm.base_price));
     if (isNaN(base_price) || base_price <= 0) { toastError("Base Price is required"); return; }
-    // Lean rows are keyed by Roof Style (roof_stye); other rows by Style.
-    if (isLeanFeature ? !editForm.roof_stye.trim() : !editForm.style_id) { toastError(isLeanFeature ? "Roof Style is required" : "Style is required"); return; }
+    // Lean rows are keyed by Roof Style (required); Style is optional for other rows.
+    if (isLeanFeature && !editForm.roof_stye.trim()) { toastError("Roof Style is required"); return; }
 
     setSaving(true);
     try {
@@ -1379,7 +1402,7 @@ function MatrixTable({ featureId, prices, styles, regions, framings, onRefresh, 
         feature_id: featureId,
         ...(isLeanFeature
           ? { style_id: null, roof_stye: editForm.roof_stye.trim() }
-          : { style_id: parseInt(editForm.style_id) }),
+          : { style_id: editForm.style_id ? parseInt(editForm.style_id) : null, roof_stye: editForm.roof_stye.trim() || null }),
         width: editForm.width ? parseInt(editForm.width) : null,
         length: editForm.length ? parseInt(editForm.length) : null,
         height: editForm.height ? parseInt(editForm.height) : null,
@@ -1455,6 +1478,15 @@ function MatrixTable({ featureId, prices, styles, regions, framings, onRefresh, 
         : row.style_name,
     },
     ...(!isLeanFeature ? [{
+      key: "roof_stye", label: "Roof Style", width: 140, sortable: true,
+      render: (row) => editingId === row.matrix_price_id
+        ? <select className="form-select form-select-sm" value={editForm.roof_stye ?? ""} onChange={(e) => setEditForm((p) => ({ ...p, roof_stye: e.target.value }))}>
+            <option value="">—</option>
+            {roofStyleOptions(editForm.roof_stye).map((opt) => <option key={opt} value={opt}>{opt}</option>)}
+          </select>
+        : (row.roof_stye || "—"),
+    }] : []),
+    ...(!isLeanFeature ? [{
       key: "framing_name", label: "Framing", width: 150, sortable: true,
       render: (row) => editingId === row.matrix_price_id
         ? <select className="form-select form-select-sm" value={editForm.framing ?? ""} onChange={(e) => setEditForm((p) => ({ ...p, framing: e.target.value }))}>
@@ -1517,10 +1549,10 @@ function MatrixTable({ featureId, prices, styles, regions, framings, onRefresh, 
         if (selected.size === 0) return <span className="text-muted small">All regions</span>;
         return (
           <div className="d-flex flex-wrap gap-1">
-            {[...selected].map((rid) => {
-              const reg = regions.find((r) => r.region_id === rid);
-              return <Badge key={rid} variant="info" className="small">{reg?.state_code ?? rid}</Badge>;
-            })}
+            {[...selected]
+              .map((rid) => ({ rid, code: String(regions.find((r) => r.region_id === rid)?.state_code ?? rid) }))
+              .sort((a, b) => a.code.localeCompare(b.code))
+              .map(({ rid, code }) => <Badge key={rid} variant="info" className="small">{code}</Badge>)}
           </div>
         );
       },
@@ -1545,6 +1577,7 @@ function MatrixTable({ featureId, prices, styles, regions, framings, onRefresh, 
     { key: "base_price", label: "Price", type: TABLE_FILTER_TYPES.TEXT },
   ] : [
     { key: "style_name", label: "Style", type: TABLE_FILTER_TYPES.SELECT, options: styleFilterOptions },
+    { key: "roof_stye", label: "Roof Style", type: TABLE_FILTER_TYPES.SELECT, options: ROOF_STYLE_OPTIONS.map((value) => ({ label: value, value })) },
     { key: "framing", label: "Framing", type: TABLE_FILTER_TYPES.SELECT, options: (framings ?? []).map((f) => ({ label: f.framing_name, value: String(f.id) })) },
     { key: "width", label: "Width", type: TABLE_FILTER_TYPES.TEXT },
     { key: "length", label: "Length", type: TABLE_FILTER_TYPES.TEXT },
@@ -1579,7 +1612,7 @@ function MatrixTable({ featureId, prices, styles, regions, framings, onRefresh, 
       <Modal title={isLeanFeature ? "Add Lean Structure Price" : "Add Base Price"} show={addOpen} onHide={() => setAddOpen(false)} size="lg">
           <div className="row g-2 mb-2">
             <div className="col-3">
-              <label className="form-label small mb-1">{isLeanFeature ? "Roof Style *" : "Style *"}</label>
+              <label className="form-label small mb-1">{isLeanFeature ? "Roof Style *" : "Style"}</label>
               {isLeanFeature ? (
                 <select className="form-select form-select-sm" value={addForm.roof_stye} onChange={(e) => setAddForm({ ...addForm, roof_stye: e.target.value })}>
                   <option value="">—</option>
@@ -1587,6 +1620,7 @@ function MatrixTable({ featureId, prices, styles, regions, framings, onRefresh, 
                 </select>
               ) : (
                 <select className="form-select form-select-sm" value={addForm.style_id} onChange={(e) => setAddForm({ ...addForm, style_id: e.target.value })}>
+                  <option value="">—</option>
                   {styles.map((s) => <option key={s.style_id} value={s.style_id}>{s.name}</option>)}
                 </select>
               )}
@@ -1611,6 +1645,13 @@ function MatrixTable({ featureId, prices, styles, regions, framings, onRefresh, 
                 <select className="form-select form-select-sm" value={addForm.framing ?? ""} onChange={(e) => setAddForm({ ...addForm, framing: e.target.value })}>
                   <option value="">—</option>
                   {(framings ?? []).map((f) => <option key={f.id} value={String(f.id)}>{f.framing_name}</option>)}
+                </select>
+              </div>
+              <div className="col-3">
+                <label className="form-label small mb-1">Roof Style</label>
+                <select className="form-select form-select-sm" value={addForm.roof_stye} onChange={(e) => setAddForm({ ...addForm, roof_stye: e.target.value })}>
+                  <option value="">—</option>
+                  {roofStyleOptions(addForm.roof_stye).map((opt) => <option key={opt} value={opt}>{opt}</option>)}
                 </select>
               </div>
             </div>
@@ -1654,14 +1695,15 @@ function MatrixTable({ featureId, prices, styles, regions, framings, onRefresh, 
           { label: "Length", value: viewRow.length ?? "—" },
           { label: "Roof Style", value: viewRow.roof_stye ?? "—" },
           { label: "Price", value: formatCurrency(viewRow.base_price) },
-          { label: "Regions", value: formatRegionNames(regions, regionSelections[viewRow.matrix_price_id] ?? originalRegionRef.current[String(viewRow.matrix_price_id)] ?? []), full: true },
+          { label: "Regions", value: formatRegionCodes(regions, regionSelections[viewRow.matrix_price_id] ?? originalRegionRef.current[String(viewRow.matrix_price_id)] ?? []), full: true },
         ] : [
           { label: "Style", value: viewRow.style_name ?? "—" },
           { label: "Framing", value: viewRow.framing_name ?? "—" },
+          { label: "Roof Style", value: viewRow.roof_stye || "—" },
           { label: "Width", value: viewRow.width ?? "—" },
           { label: "Length", value: viewRow.length ?? "—" },
           { label: "Base Price", value: formatCurrency(viewRow.base_price) },
-          { label: "Regions", value: formatRegionNames(regions, regionSelections[viewRow.matrix_price_id] ?? originalRegionRef.current[String(viewRow.matrix_price_id)] ?? []), full: true },
+          { label: "Regions", value: formatRegionCodes(regions, regionSelections[viewRow.matrix_price_id] ?? originalRegionRef.current[String(viewRow.matrix_price_id)] ?? []), full: true },
         ]) : []}
       />
 
@@ -2044,6 +2086,7 @@ const EMPTY_OPTION_FORM = {
   max_length: "",
   min_height: "",
   max_height: "",
+  wall_location: "",
   selectedRegionIds: [],
 };
 
@@ -2100,7 +2143,7 @@ function buildOptionAutoName(form) {
   return "Custom Frameout";
 }
 
-function OptionsEditor({ featureId, options, onRefresh, isMultiplier = false, allowedDimensions = null, singleValueDimensions = [], hideName = false, regions = [], enableRegions = false, regionPredicate = null, dimensionsBeforePrice = false, featureName = "Option" }) {
+function OptionsEditor({ featureId, options, onRefresh, isMultiplier = false, allowedDimensions = null, singleValueDimensions = [], hideName = false, regions = [], enableRegions = false, regionPredicate = null, dimensionsBeforePrice = false, featureName = "Option", nameLabel = "Option Name", showWallLocation = false }) {
   const pricingKey = isMultiplier ? "multiplier" : "price";
   const singleDims = useMemo(() => new Set(singleValueDimensions ?? []), [singleValueDimensions]);
   const dimensionGroups = useMemo(() => {
@@ -2164,12 +2207,12 @@ function OptionsEditor({ featureId, options, onRefresh, isMultiplier = false, al
 
   const handleAdd = async () => {
     const name = hideName ? "" : addForm.name.trim();
-    if (!hideName && !name) { toastError("Option name required"); return; }
+    if (!hideName && !name) { toastError(`${nameLabel} required`); return; }
     const value = parseFloat(addForm[pricingKey]);
     if (isNaN(value)) { toastError(isMultiplier ? "Multiplier required" : "Price required"); return; }
     setSaving(true);
     try {
-      const result = await upsertOption({ feature_id: featureId, name, [pricingKey]: value, ...optionDimensionPayload(addForm, dimensionKeys) });
+      const result = await upsertOption({ feature_id: featureId, name, [pricingKey]: value, ...optionDimensionPayload(addForm, dimensionKeys), ...(showWallLocation ? { wall_location: addForm.wall_location.trim() || null } : {}) });
       if (addIsRegionOption) {
         const realId = result?.option_id;
         if (realId && addForm.selectedRegionIds.length > 0) {
@@ -2189,7 +2232,7 @@ function OptionsEditor({ featureId, options, onRefresh, isMultiplier = false, al
   const handleStartEdit = useCallback((row) => {
     setEditingId(row.option_id);
     const regIds = regionSelections[row.option_id] ?? originalRegionRef.current[String(row.option_id)] ?? [];
-    setEditForm({ name: row.name ?? "", price: row.price ?? "", multiplier: row.multiplier ?? "", ...optionDimensionFields(row), selectedRegionIds: [...regIds] });
+    setEditForm({ name: row.name ?? "", price: row.price ?? "", multiplier: row.multiplier ?? "", ...optionDimensionFields(row), wall_location: row.wall_location ?? "", selectedRegionIds: [...regIds] });
   }, [regionSelections]);
 
   const handleCancel = useCallback(() => {
@@ -2206,12 +2249,12 @@ function OptionsEditor({ featureId, options, onRefresh, isMultiplier = false, al
 
   const handleSave = useCallback(async () => {
     const name = hideName ? undefined : editForm.name.trim();
-    if (!hideName && !name) { toastError("Option name required"); return; }
+    if (!hideName && !name) { toastError(`${nameLabel} required`); return; }
     const value = parseFloat(editForm[pricingKey]);
     if (isNaN(value)) { toastError(isMultiplier ? "Multiplier required" : "Price required"); return; }
     setSaving(true);
     try {
-      await upsertOption({ option_id: editingId, feature_id: featureId, name, [pricingKey]: value, ...optionDimensionPayload(editForm, dimensionKeys) });
+      await upsertOption({ option_id: editingId, feature_id: featureId, name, [pricingKey]: value, ...optionDimensionPayload(editForm, dimensionKeys), ...(showWallLocation ? { wall_location: editForm.wall_location.trim() || null } : {}) });
       if (enableRegions) {
         const editingRow = options.find((o) => o.option_id === editingId);
         if (isRegionOption(editingRow)) {
@@ -2235,7 +2278,7 @@ function OptionsEditor({ featureId, options, onRefresh, isMultiplier = false, al
       await onRefresh();
     } catch (err) { toastError(err.message); }
     finally { setSaving(false); }
-  }, [editingId, editForm, featureId, onRefresh, pricingKey, isMultiplier, dimensionKeys, hideName, enableRegions, options, isRegionOption]);
+  }, [editingId, editForm, featureId, onRefresh, pricingKey, isMultiplier, dimensionKeys, hideName, enableRegions, options, isRegionOption, nameLabel, showWallLocation]);
 
   const handleDelete = useCallback(async (row) => {
     setSaving(true);
@@ -2250,12 +2293,20 @@ function OptionsEditor({ featureId, options, onRefresh, isMultiplier = false, al
   const optionsColumns = useMemo(() => {
     const nameColumns = hideName ? [] : [
       {
-        key: "name", label: "Option Name", width: 250, sortable: true,
+        key: "name", label: nameLabel, width: 250, sortable: true,
         render: (row) => editingId === row.option_id
           ? <input className="form-control form-control-sm" value={editForm.name} onChange={(e) => setEditForm((p) => ({ ...p, name: e.target.value }))} />
           : row.name,
       },
     ];
+    const wallColumns = showWallLocation ? [
+      {
+        key: "wall_location", label: "Wall Location", width: 170, sortable: true,
+        render: (row) => editingId === row.option_id
+          ? <input className="form-control form-control-sm" value={editForm.wall_location} onChange={(e) => setEditForm((p) => ({ ...p, wall_location: e.target.value }))} />
+          : (row.wall_location || "—"),
+      },
+    ] : [];
     const priceColumn = {
       key: pricingKey, label: isMultiplier ? "Multiplier" : "Price", width: 140, sortable: true,
       render: (row) => editingId === row.option_id
@@ -2325,13 +2376,14 @@ function OptionsEditor({ featureId, options, onRefresh, isMultiplier = false, al
 
     return [
       ...nameColumns,
-      // Custom Frameout: Width/Height before Price (dimension-first layout).
+      ...wallColumns,
+      // Custom Frameout: sizes before Price (dimension-first layout).
       ...(dimensionsBeforePrice ? dimensionCols : []),
       priceColumn,
       ...(dimensionsBeforePrice ? [] : dimensionCols),
       ...regionColumns,
     ];
-  }, [editingId, editForm, pricingKey, isMultiplier, dimensionGroups, singleDims, hideName, regionSelections, regions, enableRegions, dimensionsBeforePrice, isRegionOption]);
+  }, [editingId, editForm, pricingKey, isMultiplier, dimensionGroups, singleDims, hideName, regionSelections, regions, enableRegions, dimensionsBeforePrice, isRegionOption, nameLabel, showWallLocation]);
 
   const optionsActions = useMemo(() => [
     { key: "view-option", label: "View", type: "secondary", icon: "eye", onClick: (r) => setViewRow(r) },
@@ -2343,10 +2395,11 @@ function OptionsEditor({ featureId, options, onRefresh, isMultiplier = false, al
   ], [editingId, saving, handleStartEdit, handleSave, handleCancel, handleDelete]);
 
   const optionsFilterConfig = useMemo(() => createFilterConfig([
-    ...(hideName ? [] : [{ key: "name", label: "Option Name", type: TABLE_FILTER_TYPES.TEXT }]),
+    ...(hideName ? [] : [{ key: "name", label: nameLabel, type: TABLE_FILTER_TYPES.TEXT }]),
     { key: pricingKey, label: isMultiplier ? "Multiplier" : "Price", type: TABLE_FILTER_TYPES.TEXT },
+    ...(showWallLocation ? [{ key: "wall_location", label: "Wall Location", type: TABLE_FILTER_TYPES.TEXT }] : []),
     ...dimensionColumns.map((d) => ({ key: d.key, label: d.label, type: TABLE_FILTER_TYPES.TEXT })),
-  ]), [pricingKey, isMultiplier, dimensionColumns, hideName]);
+  ]), [pricingKey, isMultiplier, dimensionColumns, hideName, nameLabel, showWallLocation]);
 
   return (
     <div>
@@ -2376,7 +2429,7 @@ function OptionsEditor({ featureId, options, onRefresh, isMultiplier = false, al
         <div className="d-flex gap-2 align-items-end flex-wrap">
           {!hideName && (
             <div style={{ flex: 2, minWidth: 180 }}>
-              <label className="form-label small mb-1">Option Name *</label>
+              <label className="form-label small mb-1">{nameLabel} *</label>
               <input className="form-control form-control-sm" value={addForm.name} onChange={(e) => setAddForm({ ...addForm, name: e.target.value })} />
             </div>
           )}
@@ -2386,6 +2439,12 @@ function OptionsEditor({ featureId, options, onRefresh, isMultiplier = false, al
           </div>
         </div>
         <div className="row g-2 mt-2">
+          {showWallLocation && (
+            <div className="col-6">
+              <label className="form-label small mb-1">Wall Location</label>
+              <input className="form-control form-control-sm" value={addForm.wall_location} onChange={(e) => setAddForm({ ...addForm, wall_location: e.target.value })} />
+            </div>
+          )}
           {dimensionGroups.map((g) => (
             <div key={g.key} className="col-6">
               <label className="form-label small mb-1">{g.label}</label>
@@ -2432,9 +2491,13 @@ function OptionsEditor({ featureId, options, onRefresh, isMultiplier = false, al
         onHide={() => setViewRow(null)}
         title="Option"
         fields={viewRow ? [
-          ...(hideName ? [] : [{ label: "Option Name", value: viewRow.name ?? "—" }]),
+          ...(hideName ? [] : [{ label: nameLabel, value: viewRow.name ?? "—" }]),
           { label: isMultiplier ? "Multiplier" : "Price", value: isMultiplier ? (viewRow.multiplier ?? "—") : formatCurrency(viewRow.price) },
-          ...dimensionColumns.map((d) => ({ label: d.label, value: viewRow[d.key] ?? "—" })),
+          ...(showWallLocation ? [{ label: "Wall Location", value: viewRow.wall_location || "—" }] : []),
+          ...dimensionGroups.map((g) => ({
+            label: g.label,
+            value: singleDims.has(g.key) ? (viewRow[g.min] ?? "—") : formatRange(viewRow[g.min], viewRow[g.max]),
+          })),
           ...(enableRegions && isRegionOption(viewRow) ? [{ label: "Regions", value: formatRegionCodes(regions, regionSelections[viewRow.option_id] ?? originalRegionRef.current[String(viewRow.option_id)] ?? []), full: true }] : []),
         ] : []}
       />
@@ -2460,7 +2523,7 @@ function panelPricingRowLabel(row, panelTypes) {
   return `${type} / ${size}`;
 }
 
-function PanelEditor({ featureId, panelPricing, regions, onRefresh }) {
+function PanelEditor({ featureId, panelPricing, regions, onRefresh, panelScope = null }) {
   const [editingId, setEditingId] = useState(null);
   const [saving, setSaving] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
@@ -2476,17 +2539,25 @@ function PanelEditor({ featureId, panelPricing, regions, onRefresh }) {
     String(p.panel_name ?? "").toLowerCase().includes("fully closed"),
   )?.panel_type_id ?? "", [panelTypes]);
 
-  // Panel types (dropdown options; mapped from metal_s_panel_type)
+  // Panel types (dropdown options; mapped from metal_s_panel_type), limited to
+  // the feature's scope: "lean" = "Lean - …" types + Custom; "base" = non-lean.
   useEffect(() => {
     let cancelled = false;
+    const inScope = (pt) => {
+      const n = String(pt?.panel_name ?? "").trim().toLowerCase();
+      const isLean = /^lean\b/.test(n);
+      if (panelScope === "lean") return isLean || n.includes("custom");
+      if (panelScope === "base") return !isLean;
+      return true;
+    };
     (async () => {
       try {
         const types = await loadPanelTypes();
-        if (!cancelled) setPanelTypes(types ?? []);
+        if (!cancelled) setPanelTypes((types ?? []).filter(inScope));
       } catch (err) { /* silently fail */ }
     })();
     return () => { cancelled = true; };
-  }, []);
+  }, [panelScope]);
 
   // Apply the default panel type once types load (doesn't clobber a manual pick).
   useEffect(() => {
@@ -2744,10 +2815,13 @@ function PanelEditor({ featureId, panelPricing, regions, onRefresh }) {
     { key: "delete-price", label: "Delete", type: "danger", icon: "trash", visible: (r) => editingId !== r.panel_pricing_id, confirm: true, confirmMessage: (r) => `Delete panel price row "${panelPricingRowLabel(r, panelTypes)}"? This cannot be undone.`, onClick: (r) => handleDelete(r), disabled: saving },
   ], [editingId, saving, handleStartEdit, handleSave, handleCancel, handleDelete, panelTypes]);
 
-  const panelPricingForTable = useMemo(() => panelPricing.map((row) => ({
-    ...row,
-    width_range: formatPanelWidthRange(row),
-  })), [panelPricing]);
+  const panelPricingForTable = useMemo(() => {
+    // Scoped pages show only rows of their panel types (all rows until types load).
+    const ids = panelScope && panelTypes.length > 0 ? new Set(panelTypes.map((pt) => pt.panel_type_id)) : null;
+    return panelPricing
+      .filter((row) => !ids || ids.has(row.panel_type_id))
+      .map((row) => ({ ...row, width_range: formatPanelWidthRange(row) }));
+  }, [panelPricing, panelScope, panelTypes]);
 
   const panelFilterConfig = useMemo(() => createFilterConfig([
     { key: "panel_type_id", label: "Panel Type", type: TABLE_FILTER_TYPES.SELECT, options: panelTypes.map((pt) => ({ label: panelTypeLabel(pt), value: String(pt.panel_type_id) })) },
@@ -2933,7 +3007,7 @@ function DoorWindowTypeSelect({ value, options, onChange, onAddType }) {
   );
 }
 
-function DoorWindowEditor({ featureId, items, regions, onRefresh, fixedType = null }) {
+function DoorWindowEditor({ featureId, items, regions, onRefresh, fixedType = null, hideSortColumn = false }) {
   const defaultType = fixedType || "door";
   const [editingId, setEditingId] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -3133,6 +3207,8 @@ function DoorWindowEditor({ featureId, items, regions, onRefresh, fixedType = nu
       
       {
         key: "sort_order", label: "Sort Order", width: 100, sortable: true,
+        // Hidden by default on the Door tab (hideSortColumn); data/order unchanged.
+        defaultVisible: !hideSortColumn,
         sortValue: (row) => Number(row.sort_order ?? 0),
         render: (row) => editingId === row.item_id
           ? <input type="number" className="form-control form-control-sm" value={editForm.sort_order} onChange={(e) => setEditForm((p) => ({ ...p, sort_order: e.target.value.replace(/[^0-9]/g, "") }))} />
@@ -3177,7 +3253,7 @@ function DoorWindowEditor({ featureId, items, regions, onRefresh, fixedType = nu
         return <span className="small text-truncate d-inline-block" style={{ maxWidth: 250 }} title={picked.map((r) => r.name).join(", ")}>{codes.join(", ")}</span>;
       },
     },
-  ], [editingId, editForm, regionSelections, regions, fixedType, typeOptions, handleAddType]);
+  ], [editingId, editForm, regionSelections, regions, fixedType, typeOptions, handleAddType, hideSortColumn]);
 
   const doorWindowActions = useMemo(() => [
     { key: "view-door-window", label: "View", type: "secondary", icon: "eye", onClick: (r) => setViewRow(r) },
@@ -3287,7 +3363,7 @@ function DoorWindowEditor({ featureId, items, regions, onRefresh, fixedType = nu
           { label: "Price", value: formatCurrency(viewRow.price) },      
            { label: "Type", value: doorWindowTypeLabel(fixedType || viewRow.item_type) },   
           { label: "Sort Order", value: viewRow.sort_order ?? "—" },
-          { label: "Regions", value: formatRegionNames(regions, regionSelections[viewRow.item_id] ?? originalRegionRef.current[String(viewRow.item_id)] ?? []), full: true },
+          { label: "Regions", value: formatRegionCodes(regions, regionSelections[viewRow.item_id] ?? originalRegionRef.current[String(viewRow.item_id)] ?? []), full: true },
         ] : []}
       />
 
@@ -3297,14 +3373,51 @@ function DoorWindowEditor({ featureId, items, regions, onRefresh, fixedType = nu
 
 // ─── COLOR EDITOR ──────────────────────────────────────────
 
+const colorCategoryLabel = (c) => c.category_name?.trim() || `Category ${c.category_id}`;
+
+// Swatches of one color group, split by category (uncategorized last).
+function groupColorsByCategory(opts, categories) {
+  const known = new Set(categories.map((c) => String(c.category_id)));
+  const sections = categories.map((c) => ({
+    key: String(c.category_id),
+    label: colorCategoryLabel(c),
+    opts: opts.filter((o) => String(o.category_id) === String(c.category_id)),
+  }));
+  sections.push({ key: "none", label: "No category", opts: opts.filter((o) => !known.has(String(o.category_id))) });
+  return sections.filter((s) => s.opts.length > 0);
+}
+
+// Active categories (empty is_active counts as active), plus the current one.
+function ColorCategorySelect({ categories, value, onChange }) {
+  const choices = categories.filter((c) => c.is_active !== false || String(c.category_id) === String(value));
+  return (
+    <select className="form-select form-select-sm" aria-label="Category" value={value ?? ""} onChange={(e) => onChange(e.target.value)}>
+      <option value="">— No category —</option>
+      {choices.map((c) => (
+        <option key={c.category_id} value={c.category_id}>
+          {colorCategoryLabel(c)}{c.is_active === false ? " (inactive)" : ""}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 function ColorEditor({ featureId, groups, onRefresh }) {
+  const [categories, setCategories] = useState([]);
+  useEffect(() => {
+    let cancelled = false;
+    loadColorCategories()
+      .then((rows) => { if (!cancelled) setCategories(rows); })
+      .catch((err) => { if (!cancelled) toastError(err.message); });
+    return () => { cancelled = true; };
+  }, []);
   const [expandedGroup, setExpandedGroup] = useState(groups[0]?.color_group_id ?? null);
   const [groupOptions, setGroupOptions] = useState({});
   const [loadingGroup, setLoadingGroup] = useState(null);
   const [addGroupOpen, setAddGroupOpen] = useState(false);
   const [addGroupName, setAddGroupName] = useState("");
   const [addOptOpen, setAddOptOpen] = useState(null); // color_group_id or null
-  const [addOptForm, setAddOptForm] = useState({ name: "", hex_code: "#888888", upcharge: "0" });
+  const [addOptForm, setAddOptForm] = useState({ name: "", hex_code: "#888888", upcharge: "0", category_id: "" });
 
   // Load options when a group is expanded
   useEffect(() => {
@@ -3349,9 +3462,10 @@ function ColorEditor({ featureId, groups, onRefresh }) {
         name: addOptForm.name.trim(),
         hex_code: addOptForm.hex_code,
         upcharge: parseFloat(addOptForm.upcharge) || 0,
+        category_id: addOptForm.category_id ? Number(addOptForm.category_id) : null,
         sort_order: (groupOptions[groupId]?.length ?? 0) + 1,
       });
-      setAddOptForm({ name: "", hex_code: "#888888", upcharge: "0" });
+      setAddOptForm({ name: "", hex_code: "#888888", upcharge: "0", category_id: "" });
       setAddOptOpen(null);
       toastSuccess("Color added");
       await refreshGroup(groupId);
@@ -3402,12 +3516,20 @@ function ColorEditor({ featureId, groups, onRefresh }) {
               <div className="card-body py-2">
                 {!groupOptions[group.color_group_id] ? <p className="text-muted small mb-0">Loading...</p> : (
                   <>
-                    <div className="d-flex flex-wrap gap-2 mb-2">
-                      {opts.map((opt) => (
-                        <ColorSwatch key={opt.color_option_id} opt={opt} groupId={group.color_group_id} onUpdate={handleUpdateOpt} onDelete={handleDeleteOpt} />
-                      ))}
-                    </div>
-                    <Button size="sm" variant="outline-primary" onClick={() => { setAddOptOpen(group.color_group_id); setAddOptForm({ name: "", hex_code: "#888888", upcharge: "0" }); }}><FontAwesomeIcon icon={faPlus} /> Color</Button>
+                    {groupColorsByCategory(opts, categories).map((section, _, all) => (
+                      <div key={section.key} className="mb-2">
+                        {/* No heading when nothing in this group has a category */}
+                        {(all.length > 1 || section.key !== "none") && (
+                          <div className="small fw-semibold text-muted mb-1">{section.label} ({section.opts.length})</div>
+                        )}
+                        <div className="d-flex flex-wrap gap-2">
+                          {section.opts.map((opt) => (
+                            <ColorSwatch key={opt.color_option_id} opt={opt} groupId={group.color_group_id} categories={categories} onUpdate={handleUpdateOpt} onDelete={handleDeleteOpt} />
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                    <Button size="sm" variant="outline-primary" onClick={() => { setAddOptOpen(group.color_group_id); setAddOptForm({ name: "", hex_code: "#888888", upcharge: "0", category_id: "" }); }}><FontAwesomeIcon icon={faPlus} /> Color</Button>
                   </>
                 )}
                 {addOptOpen === group.color_group_id && (
@@ -3424,6 +3546,10 @@ function ColorEditor({ featureId, groups, onRefresh }) {
                       <div style={{ minWidth: 80 }}>
                         <label className="form-label small mb-1">Upcharge</label>
                         <input className="form-control form-control-sm" value={addOptForm.upcharge} onChange={(e) => setAddOptForm({ ...addOptForm, upcharge: e.target.value })} />
+                      </div>
+                      <div style={{ minWidth: 150 }}>
+                        <label className="form-label small mb-1">Category</label>
+                        <ColorCategorySelect categories={categories} value={addOptForm.category_id} onChange={(v) => setAddOptForm({ ...addOptForm, category_id: v })} />
                       </div>
                       <div className="d-flex gap-1">
                         <Button size="sm" onClick={() => handleAddOpt(group.color_group_id)}>Add</Button>
@@ -3451,9 +3577,9 @@ function ColorEditor({ featureId, groups, onRefresh }) {
   );
 }
 
-function ColorSwatch({ opt, groupId, onUpdate, onDelete }) {
+function ColorSwatch({ opt, groupId, categories = [], onUpdate, onDelete }) {
   const [editing, setEditing] = useState(false);
-  const [form, setForm] = useState({ name: opt.name, hex_code: opt.hex_code, upcharge: opt.upcharge });
+  const [form, setForm] = useState({ name: opt.name, hex_code: opt.hex_code, upcharge: opt.upcharge, category_id: opt.category_id ?? "" });
 
   if (editing) {
     return (
@@ -3465,8 +3591,11 @@ function ColorSwatch({ opt, groupId, onUpdate, onDelete }) {
           <input type="color" className="form-control form-control-sm form-control-color" value={form.hex_code} onChange={(e) => setForm({ ...form, hex_code: e.target.value })} />
           <input className="form-control form-control-sm" placeholder="Upcharge" value={form.upcharge} onChange={(e) => setForm({ ...form, upcharge: e.target.value })} style={{ width: 80 }} />
         </div>
+        <div className="mb-1">
+          <ColorCategorySelect categories={categories} value={form.category_id} onChange={(v) => setForm({ ...form, category_id: v })} />
+        </div>
         <div className="d-flex gap-1">
-          <Button size="sm" onClick={() => { onUpdate({ ...opt, name: form.name, hex_code: form.hex_code, upcharge: parseFloat(form.upcharge) || 0 }, groupId); setEditing(false); }}>Save</Button>
+          <Button size="sm" onClick={() => { onUpdate({ ...opt, name: form.name, hex_code: form.hex_code, upcharge: parseFloat(form.upcharge) || 0, category_id: form.category_id ? Number(form.category_id) : null }, groupId); setEditing(false); }}>Save</Button>
           <Button size="sm" variant="secondary" onClick={() => setEditing(false)}>Cancel</Button>
           <Button size="sm" variant="danger" onClick={() => onDelete(opt.color_option_id, groupId)}>Delete</Button>
         </div>
@@ -3475,7 +3604,7 @@ function ColorSwatch({ opt, groupId, onUpdate, onDelete }) {
   }
 
   return (
-    <div className="text-center" style={{ cursor: "pointer" }} title={`${opt.name} (${opt.hex_code})${Number(opt.upcharge) > 0 ? ` +$${opt.upcharge}` : ""}`} onClick={() => { setEditing(true); setForm({ name: opt.name, hex_code: opt.hex_code, upcharge: opt.upcharge }); }}>
+    <div className="text-center" style={{ cursor: "pointer" }} title={`${opt.name} (${opt.hex_code})${Number(opt.upcharge) > 0 ? ` +$${opt.upcharge}` : ""}`} onClick={() => { setEditing(true); setForm({ name: opt.name, hex_code: opt.hex_code, upcharge: opt.upcharge, category_id: opt.category_id ?? "" }); }}>
       <div style={{ width: 36, height: 36, borderRadius: "50%", background: opt.hex_code, border: "2px solid #ccc", margin: "0 auto" }} />
       <div className="small text-truncate" style={{ maxWidth: 60, fontSize: "0.65rem" }}>{opt.name}</div>
       {Number(opt.upcharge) > 0 && <div style={{ fontSize: "0.6rem" }} className="text-muted">+${opt.upcharge}</div>}

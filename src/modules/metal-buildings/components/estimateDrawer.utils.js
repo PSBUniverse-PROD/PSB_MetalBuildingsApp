@@ -1,6 +1,17 @@
-import { calcPanelOptionPrice, resolveSelectedColorOption, leantoCustomWallItems, leantoWallLabel } from "../data/metalBuildings.data";
+import { calcPanelOptionPrice, deriveCustomRenderType, deriveCustomSidingStyle, resolveSelectedColorOption, leantoWallLabel } from "../data/metalBuildings.data";
 import { getStyleProfile } from "../data/styleProfiles";
 import { buildOrderForm } from "./orderForm.utils";
+import { doorSwingOf, rollupCornersOf, rollupSealOf, rollupOpenerOf, ROLLUP_SEALS, ROLLUP_OPENERS } from "../data/openings";
+
+// Seal / Opener rows for a roll-up — only when something other than the
+// default ("No Seal" / "None") is picked.
+// The Opener row carries its price (Other Fees "Easy Door Opener").
+function rollupExtraRows(seal, opener, openerPrice = 0, sealPrice = 0) {
+  return [
+    ...(seal && seal !== ROLLUP_SEALS[0] ? [{ label: 'Seal', value: seal, price: Number(sealPrice) || 0 }] : []),
+    ...(opener && opener !== ROLLUP_OPENERS[0] ? [{ label: 'Opener', value: opener, price: Number(openerPrice) || 0 }] : []),
+  ];
+}
 
 const DOOR_WINDOW_DOOR_TYPES = new Set([
   "door",
@@ -48,11 +59,27 @@ function findColorOption(colorGroups, colorOptions, colorSelections, groupName, 
   return resolveSelectedColorOption(colorOptions, group.color_group_id, selectedId);
 }
 
+// Standard colors the 3D preview uses when a part has no color picked
+// (ConfiguratorViewV1 roofColor / wallColor / trimColor fallbacks).
+const STANDARD_COLOR_HEX = { Roof: "#C89B68", Trim: "#C89B68", Siding: "#E0E0E0" };
+
+// Order Form color for a part with no pick: the group's option with the
+// standard hex (its real name), else "Standard" with that swatch. null when
+// the building has no such color group.
+function standardColorOption(colorGroups, colorOptions, groupName) {
+  const hex = STANDARD_COLOR_HEX[groupName];
+  const group = colorGroups?.find((g) => g.name?.toLowerCase() === groupName.toLowerCase());
+  if (!hex || !group) return null;
+  const opt = (colorOptions ?? []).find((o) => o.color_group_id === group.color_group_id
+    && String(o.hex_code ?? "").toUpperCase() === hex);
+  return opt ?? { name: "Standard", hex_code: hex };
+}
+
 function buildWallPanelItems({
   panelFeature,
   panelLocations,
   panelOptions,
-  panelPricing,
+  customWallRows,
   wallSelections,
   width,
   length,
@@ -99,28 +126,23 @@ function buildWallPanelItems({
       });
   }
 
-  // "Custom" mode (ConfiguratorViewV1): each wall's selection is a
-  // metal_m_panel_pricing row (panel type "Custom"), priced flat from its `price`.
-  // Only used when the caller supplies panelPricing (V1); otherwise the legacy
-  // metal_s_panel_option path below handles the selection (e.g. ConfiguratorViewV2).
-  if (wallMode === "custom" && panelPricing) {
-    const locs = panelLocations.filter((l) => l.feature_id === panelFeature.feature_id);
-    return locs
-      .map((loc) => {
-        const selectedId = wallSelections?.[loc.location_id];
-        if (!selectedId) return null;
-        const row = panelPricing.find((r) => r.panel_pricing_id === selectedId);
-        if (!row) return null;
-        const price = Number(row.price ?? 0);
-        // Skip no-op / free rows (e.g. explicitly set "Open (No Panel)").
-        if (price <= 0) return null;
-        return {
-          label: loc.name,
-          value: row.option_name ?? "Custom Panel",
-          price,
-        };
-      })
-      .filter(Boolean);
+  // "Custom" mode (ConfiguratorViewV1): customWallRows holds each wall's
+  // metal_m_panel_pricing row for the current size and region (price = null
+  // when none fits). Without it the legacy metal_s_panel_option path below
+  // handles the selection (e.g. ConfiguratorViewV2).
+  if (wallMode === "custom" && customWallRows) {
+    return panelLocations.flatMap((loc) => {
+      const row = customWallRows[loc.location_id];
+      if (!row || deriveCustomRenderType(row) === false) return [];
+      const name = (row.option_name ?? "Custom Panel").replace(/^(horizontal|vertical)\s+/i, "");
+      const label = String(loc.name ?? "").replace(/\s*Gable\s*/gi, " ").replace(/sidewall/gi, "Side").trim();
+      const siding = deriveCustomSidingStyle(row);
+      return [
+        // The siding direction has its own row, so drop it from the panel name.
+        row.price == null ? { label, value: `${name} (price not set)` } : { label, value: name, price: Number(row.price) },
+        { label: `${label} Siding`, value: siding ? siding.charAt(0).toUpperCase() + siding.slice(1) : sidingStyle },
+      ];
+    });
   }
 
   if (!panelOptions?.length) return [];
@@ -154,13 +176,22 @@ function buildWallPanelItems({
  * after that side's wall panel rows (panel + "… Siding"); when the side has no
  * wall rows it falls back to the end of the wall block. Rows are value-only
  * (no price), matching the "… Siding" rows. Returns the wall rows unchanged
- * unless the J-Trim option is set to "Add J-Trim (Sides)".
+ * unless J-Trim is added.
+ *
+ * "Add J-Trim (Sides & Ends)" (Custom walls) also adds a row under every wall
+ * that has a panel, right after its "… Siding" row.
  */
 function buildJTrimItems(wallItems, leantos, jTrimSelection) {
-  if (jTrimSelection !== "Add J-Trim (Sides)") return wallItems;
-  const items = [...wallItems];
+  if (!String(jTrimSelection ?? "").startsWith("Add J-Trim")) return wallItems;
+  const items = jTrimSelection === "Add J-Trim (Sides & Ends)"
+    ? wallItems.flatMap((item) => (/ Siding$/.test(item.label)
+      ? [item, { label: item.label.replace(/ Siding$/, " J-Trim"), value: jTrimSelection }]
+      : [item]))
+    : [...wallItems];
   for (const sideKey of ["left", "right"]) {
     if (!leantos?.some((lt) => lt.side_key === sideKey)) continue;
+    // This side already has its row from the wall panel above.
+    if (items.some((item) => / J-Trim$/.test(item.label) && item.label.toLowerCase().includes(sideKey))) continue;
     const row = {
       label: `${sideKey === "left" ? "Left" : "Right"} Side J-Trim`,
       value: jTrimSelection,
@@ -194,13 +225,17 @@ function buildDoorWindowItems(doorWindowSelections, doorWindowItems) {
         name: entry.name,
         price: Number(entry.price ?? 0),
         type,
+        swing: doorSwingOf({ ...entry, item_type: type }),
+        corners: rollupCornersOf({ ...entry, item_type: type }),
+        seal: rollupSealOf({ ...entry, item_type: type }),
+        opener: rollupOpenerOf({ ...entry, item_type: type }),
       });
     }
   }
   return items;
 }
 
-function buildLeantoOpeningItems(leantos) {
+function buildLeantoOpeningItems(leantos, openerPrice = 0, sealPriceOf = () => 0) {
   const items = [];
   if (!leantos?.length) return items;
   for (const lt of leantos) {
@@ -214,6 +249,11 @@ function buildLeantoOpeningItems(leantos) {
           value: `${sideLabel} Lean-To ${wallKey}`,
           price: Number(entry.price ?? 0),
         });
+        const swing = doorSwingOf(entry);
+        if (swing) items.push({ label: 'Hinges', value: swing });
+        const corners = rollupCornersOf(entry);
+        if (corners) items.push({ label: 'Corners', value: corners });
+        items.push(...rollupExtraRows(rollupSealOf(entry), rollupOpenerOf(entry), openerPrice, sealPriceOf(entry)));
       }
     }
   }
@@ -243,7 +283,9 @@ function buildLeantoSections({
   leantoConnectionFees,
   gaugeLabel,
   braceLabel,
-  panelPricing = [],
+  certifiedLabel = null,
+  leantoCustomWalls = {},
+  leantoWrap = {},
 }) {
   if (!leantos?.length) return [];
   return leantos
@@ -258,7 +300,8 @@ function buildLeantoSections({
       // (lookupLeantoBasePrice → leantoBasePrices map, keyed by side).
       items.push({
         label: `${pfx} Base Price`,
-        value: `${lt.width_ft}'x${lt.length_ft ?? lt.width_ft}'`,
+        // A wrapped corner adds the neighboring lean-to's width (12x25 → 12x37).
+        value: `${lt.width_ft}'x${(lt.length_ft ?? lt.width_ft) + (leantoWrap?.[lt.side_key]?.extraFt ?? 0)}'`,
         price: Number(leantoBasePrices?.[lt.side_key] ?? 0),
       });
 
@@ -273,13 +316,13 @@ function buildLeantoSections({
         items.push({ label: `${pfx} Storage Depth`, value: `${ltStorageDepth}'` });
       }
 
-      // Customize by Wall panels — one row per wall with its flat price.
-      for (const cw of leantoCustomWallItems(lt, panelPricing)) {
-        items.push({
-          label: `${pfx} ${leantoWallLabel(lt.side_key, cw.wallKey)}`,
-          value: cw.row.option_name ?? undefined,
-          price: cw.price,
-        });
+      // Customize by Wall panels — one row per wall, priced for its size and region.
+      for (const cw of leantoCustomWalls[lt.side_key] ?? []) {
+        const label = `${pfx} ${leantoWallLabel(lt.side_key, cw.wallKey)}`;
+        const name = cw.row.option_name ?? "Custom Panel";
+        items.push(cw.row.price == null
+          ? { label, value: `${name} (price not set)` }
+          : { label, value: name, price: cw.price });
       }
 
       // Roof Style — per-lean-to selection, priced from the Roof Style matrix
@@ -295,6 +338,8 @@ function buildLeantoSections({
       if (ltUi.roofPitch) items.push({ label: `${pfx} Roof Pitch`, value: ltUi.roofPitch, price: Number(leantoPitchPrices?.[lt.side_key] ?? 0) });
       if (gaugeLabel) items.push({ label: `${pfx} Gauge`, value: gaugeLabel });
       if (braceLabel) items.push({ label: `${pfx} Brace`, value: braceLabel });
+      // Engineer Certified — same choice as the main building (no extra price).
+      if (certifiedLabel) items.push({ label: `${pfx} Engineer Certified`, value: certifiedLabel });
       items.push({ label: `${pfx} Leg Height`, value: `${lt.height_ft}'` });
 
       // Connection Fee — priced from the DB-configured "Connection Fee" options
@@ -321,11 +366,20 @@ export function buildEstimate(params) {
     length,
     height,
     basePrice = 0,
+    // Price of one Easy Roller opener (Other Fees "Easy Door Opener").
+    rollupOpenerPrice = 0,
+    // (entry) → that roll-up's seal price (Door Seal options, by door size).
+    rollupSealPriceOf = () => 0,
     wallSelections,
     panelFeature,
     panelLocations,
     panelOptions,
-    panelPricing,
+    // Custom panels priced for the current size and region (ConfiguratorViewV1).
+    customWallRows = null,
+    leantoCustomWalls = {},
+    // Lean-to corner wraps: side_key → { corners, extraFt } and fee totals.
+    leantoWrap = {},
+    leantoWrapFees = {},
     panelTypes,
     wallMode,
     walls = {},
@@ -370,6 +424,8 @@ export function buildEstimate(params) {
     roofPitchUpcharge = 0,
     roofStyleBasePrice = 0,
     legHeightPrice = 0,
+    // Mono-slope low side (ft) — Leg Height shows "high'xlow'"; null = single value.
+    lowSideHeight = null,
     // Snow load upcharge (ConfiguratorViewV1): amount, rate label ("5%") and
     // the delivery ZIP's snow load (psf). Row is listed only with a rate label.
     snowLoadUpcharge = 0,
@@ -383,13 +439,17 @@ export function buildEstimate(params) {
     gutterPricing = null,
     gutterSideLabel = null,
     downspoutCount = 0,
+    // Chosen roll-up door color option; null when there is no roll-up door.
+    rollupDoorColor = null,
     zipCode,
     zipCity,
     zipStateCode,
   } = params;
 
   const styleName = selectedStyle?.name ?? 'Structure';
-  const title = `${styleName} (${width}×${length}×${height})`;
+  const hasLowSide = lowSideHeight != null && lowSideHeight !== "";
+  const title = `${styleName} (${width}×${length}×${height}${hasLowSide ? `×${lowSideHeight}` : ""})`;
+  const legHeightText = hasLowSide ? `${height}'x${lowSideHeight}'` : `${height}'`;
 
   const roofingLabel = roofing === 'Horizontal' ? 'A-Frame Horizontal' : 'A-Frame Vertical';
 
@@ -401,11 +461,16 @@ export function buildEstimate(params) {
   const wainscotColor = findColorOption(colorGroups, colorOptions, colorSelections, 'Wainscot', 'two_tone');
 
   // Order Form Colors column (name + hex swatch).
+  // Parts with no pick show the standard color the 3D preview uses.
+  const formRoof = roofColor ?? standardColorOption(colorGroups, colorOptions, 'Roof');
+  const formTrim = trimColor ?? standardColorOption(colorGroups, colorOptions, 'Trim');
+  const formSiding = sidingColor ?? standardColorOption(colorGroups, colorOptions, 'Siding');
   const colorRows = [
-    roofColor && { label: 'Roof', value: roofColor.name, hex: roofColor.hex_code ?? null },
-    trimColor && { label: 'Trim', value: trimColor.name, hex: trimColor.hex_code ?? null },
-    sidingColor && { label: 'Siding', value: sidingColor.name, hex: sidingColor.hex_code ?? null },
+    formRoof && { label: 'Roof', value: formRoof.name, hex: formRoof.hex_code ?? null },
+    formTrim && { label: 'Trim', value: formTrim.name, hex: formTrim.hex_code ?? null },
+    formSiding && { label: 'Siding', value: formSiding.name, hex: formSiding.hex_code ?? null },
     wainscotColor && { label: 'Wainscot', value: wainscotColor.name, hex: wainscotColor.hex_code ?? null },
+    rollupDoorColor && { label: 'Roll-up Door', value: rollupDoorColor.name, hex: rollupDoorColor.hex_code ?? null },
   ].filter(Boolean);
 
   const structuralAddonIds = new Set();
@@ -447,7 +512,7 @@ export function buildEstimate(params) {
   if (structuralAddonByLabel["Gauge"]) structureItems.push(structuralAddonByLabel["Gauge"]);
   if (structuralAddonByLabel["Brace"]) structureItems.push(structuralAddonByLabel["Brace"]);
   if (structuralAddonByLabel["Engineer Certified"]) structureItems.push(structuralAddonByLabel["Engineer Certified"]);
-  structureItems.push({ label: 'Leg Height', value: `${height}'`, price: Number(legHeightPrice ?? 0) });
+  structureItems.push({ label: 'Leg Height', value: legHeightText, price: Number(legHeightPrice ?? 0) });
   // Snow load upcharge — (Base Price + Leg Height) × rate for the delivery
   // ZIP's snow load tier (metal_s_snowload_rate). Only when a rate applies.
   if (snowLoadRatePct) {
@@ -459,9 +524,10 @@ export function buildEstimate(params) {
   }
   if (sidingColor) structureItems.push({ label: 'Siding', value: sidingColor.name, price: Number(sidingColor.upcharge ?? 0) });
   if (wainscotColor) structureItems.push({ label: 'Wainscot', value: wainscotColor.name, price: Number(wainscotColor.upcharge ?? 0) });
+  if (rollupDoorColor) structureItems.push({ label: 'Roll-up Door Color', value: rollupDoorColor.name, price: Number(rollupDoorColor.upcharge ?? 0) });
   // Wall panel rows, plus the "Add J-Trim (Sides)" rows — one "<Side> Side
   // J-Trim" row per side lean-to, placed right after that side's wall rows.
-  const wallPanelItems = buildWallPanelItems({ panelFeature, panelLocations, panelOptions, panelPricing, wallSelections, width, length, wallMode, wallPanelPrices, sidingStyle });
+  const wallPanelItems = buildWallPanelItems({ panelFeature, panelLocations, panelOptions, customWallRows, wallSelections, width, length, wallMode, wallPanelPrices, sidingStyle });
   structureItems.push(...buildJTrimItems(wallPanelItems, leantos, jTrimSelection));
 
   // One section per lean-to ("Left Lean", …) with the full lean-to detail rows.
@@ -475,7 +541,9 @@ export function buildEstimate(params) {
     leantoConnectionFees,
     gaugeLabel,
     braceLabel,
-    panelPricing,
+    certifiedLabel: structuralAddonLabels["Engineer Certified"] ?? null,
+    leantoCustomWalls,
+    leantoWrap,
   });
 
   // Gutters & downspouts — gutter run by calculateGutterPricing, downspout
@@ -510,10 +578,17 @@ export function buildEstimate(params) {
       doorWindowItems
     ),
   ];
-  const leantoOpeningItems = buildLeantoOpeningItems(leantos);
+  const leantoOpeningItems = buildLeantoOpeningItems(leantos, rollupOpenerPrice, rollupSealPriceOf);
   const doorItems = allDoorWindowItems
     .filter((i) => DOOR_WINDOW_DOOR_TYPES.has(i.type.toLowerCase()))
-    .map((i) => ({ label: i.name, value: i.wallLabel, price: i.price }));
+    // Walk doors get a "Hinges: <swing>" row right under them.
+    .flatMap((i) => [
+      { label: i.name, value: i.wallLabel, price: i.price },
+      ...(i.swing ? [{ label: 'Hinges', value: i.swing }] : []),
+      // Roll-up doors get a "Corners: <choice>" row.
+      ...(i.corners ? [{ label: 'Corners', value: i.corners }] : []),
+      ...rollupExtraRows(i.seal, i.opener, rollupOpenerPrice, rollupSealPriceOf({ name: i.name, item_type: i.type, seal: i.seal })),
+    ]);
   const windowItems = allDoorWindowItems
     .filter((i) => DOOR_WINDOW_WINDOW_TYPES.has(i.type.toLowerCase()))
     .map((i) => ({ label: i.name, value: i.wallLabel, price: i.price }));
@@ -586,6 +661,11 @@ export function buildEstimate(params) {
   }
   if (doorItems.length) sections.push({ title: 'Doors & Ramps', items: doorItems });
   if (windowItems.length) sections.push({ title: 'Windows & Accessories', items: windowItems });
+  // Other — one Wraparound Corner row per wrapping lean-to.
+  const wrapItems = Object.entries(leantoWrapFees)
+    .filter(([side]) => (leantoWrap?.[side]?.corners ?? 0) > 0)
+    .map(([side, price]) => ({ label: `${leantoSideLabel(side)} Lean Wraparound Corner`, price: Number(price ?? 0) }));
+  if (wrapItems.length) sections.push({ title: 'Other', items: wrapItems });
   if (leantoOpeningItems.length) sections.push({ title: 'Lean-To Openings', items: leantoOpeningItems });
   if (additionalItems.length) sections.push({ title: 'Additional Options', items: additionalItems });
   if (Array.isArray(customAdjustmentLines) && customAdjustmentLines.length) {
@@ -603,7 +683,7 @@ export function buildEstimate(params) {
   });
 
   const orderForm = buildOrderForm({
-    params: { selectedStyle, width, length, height, zipCode, zipCity, zipStateCode, walls, openings: doorWindowSelections, leantos: orderFormLeantos },
+    params: { selectedStyle, width, length, height, lowSideHeight, zipCode, zipCity, zipStateCode, walls, openings: doorWindowSelections, leantos: orderFormLeantos },
     sections,
     summary: { subtotal: safeSubtotal, grandTotal: safeGrandTotal, regionAdjustment: safeRegionAdjustment, taxRate, taxAmount, total, deposit: safeDeposit, discount: safeDiscount, depositDueNow, dueUponDelivery, customDiscount: safeCustomDiscount, customAdditional: safeCustomTaxable + safeCustomNonTaxable },
     colorRows,

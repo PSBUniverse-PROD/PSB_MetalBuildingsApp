@@ -275,6 +275,62 @@ export function parseOpeningDimensions(name) {
   return { widthFt: w, heightFt: h };
 }
 
+// ─── CUSTOM FRAMEOUT PRICE ─────────────────────────────────
+/**
+ * Price of a custom frameout, or null when no row matches.
+ * Row name = building width range ("12-30"); wall_location = "side" / "end"
+ * (empty = any wall); width and height ranges = the frameout's size in feet.
+ * A row for the delivery region wins over a row for all regions.
+ */
+/**
+ * Roll-up door seal price from the "Door Seal" feature options (Materials):
+ * rows named like the seal ("Header Seal", "Brush Seal") with a Width and,
+ * for some, a Height. A dimension with one value means "doors up to that
+ * size" — the smallest row that fits the door wins (a 7' door takes the 8'
+ * Header Seal); a min–max range must contain the door size; no value = any.
+ * Region rule: a row mapped to the region wins, then unrestricted rows.
+ * Returns the price, or null when no row fits.
+ */
+export function lookupRollupSealPrice({ options = [], featureId, sealName, widthFt, heightFt, regionId }) {
+  const want = String(sealName ?? "").trim().toLowerCase();
+  const num = (v) => (v === null || v === undefined || v === "" ? null : Number(v));
+  const fits = (v, min, max) => {
+    const lo = num(min), hi = num(max);
+    if (lo == null && hi == null) return true;
+    if (lo != null && hi != null) return v >= lo && v <= hi;
+    return v <= (lo ?? hi) + 1e-6;
+  };
+  const sizeOf = (min, max) => num(max) ?? num(min) ?? Infinity;
+  const matches = (options ?? [])
+    .filter((o) => o.feature_id === featureId && o.is_active !== false && String(o.name ?? "").trim().toLowerCase() === want)
+    .filter((o) => fits(widthFt, o.min_width, o.max_width) && fits(heightFt, o.min_height, o.max_height))
+    .sort((a, b) => sizeOf(a.min_width, a.max_width) - sizeOf(b.min_width, b.max_width)
+      || sizeOf(a.min_height, a.max_height) - sizeOf(b.min_height, b.max_height));
+  const regionsOf = (r) => (r.metal_m_region_feature_option ?? []).map((m) => String(m.region_id));
+  const row = matches.find((r) => regionsOf(r).includes(String(regionId)))
+    ?? matches.find((r) => regionsOf(r).length === 0);
+  return row ? Number(row.price) || 0 : null;
+}
+
+export function lookupCustomFrameoutPrice({ rows = [], regionId, buildingWidth, isEndWall, width, height }) {
+  // A range with only one value set means exactly that value.
+  const inRange = (v, min, max) =>
+    (min == null && max == null) || (v >= Number(min ?? max) && v <= Number(max ?? min));
+  const matches = rows.filter((r) => {
+    const tag = /(\d+)\s*[-–]\s*(\d+)/.exec(String(r.name ?? ""));
+    const wall = String(r.wall_location ?? "").trim().toLowerCase();
+    return tag
+      && inRange(buildingWidth, tag[1], tag[2])
+      && (!wall || wall.startsWith(isEndWall ? "end" : "side"))
+      && inRange(width, r.min_width, r.max_width)
+      && inRange(height, r.min_height, r.max_height);
+  });
+  const regionsOf = (r) => (r.metal_m_region_feature_option ?? []).map((m) => m.region_id);
+  const row = matches.find((r) => regionsOf(r).includes(regionId))
+    ?? matches.find((r) => regionsOf(r).length === 0);
+  return row ? Number(row.price) : null;
+}
+
 // ─── REGION / STATE PRICING ────────────────────────────────
 
 /**
@@ -365,6 +421,67 @@ export function findCustomWallRow(panelPricing, panelPricingId) {
   return (panelPricing ?? []).find((r) => r.panel_pricing_id === panelPricingId) ?? null;
 }
 
+// Custom rows with the same panel type, name and siding are one panel priced
+// for different sizes and regions.
+function customPanelKey(row) {
+  return [row?.panel_type_id, normName(row?.option_name), deriveCustomSidingStyle(row) ?? ""].join("|");
+}
+
+/**
+ * The price row of a selected Custom panel for one wall. `span` is the wall's
+ * own length (side wall: building length; end wall: building width).
+ * Blank width/height match any size. Rows mapped to the region win over rows
+ * without a region; rows mapped only to other regions are skipped.
+ * Returns the selected row with price = null when no price fits.
+ */
+export function resolveCustomWallRow({ panelPricing = [], panelPriceRegions = {}, regionId = null, panelPricingId, span, height }) {
+  const selected = (panelPricing ?? []).find((r) => String(r.panel_pricing_id) === String(panelPricingId));
+  if (!selected) return null;
+  const key = customPanelKey(selected);
+  const fits = panelPricing.filter((row) => {
+    if (customPanelKey(row) !== key) return false;
+    const minW = row.width != null ? Number(row.width) : null;
+    const maxW = row.max_width != null ? Number(row.max_width) : minW;
+    if (minW != null && Number(span) < minW) return false;
+    if (maxW != null && Number(span) > maxW) return false;
+    return row.height == null || Number(row.height) === Number(height);
+  });
+  const regionsOf = (row) => panelPriceRegions?.[String(row.panel_pricing_id)] ?? [];
+  const mapped = regionId == null ? [] : fits.filter((row) => regionsOf(row).some((id) => Number(id) === Number(regionId)));
+  const pool = mapped.length > 0 ? mapped : fits.filter((row) => regionsOf(row).length === 0);
+  // Exact height first, then a row with a width over a blank one.
+  const score = (row) => (row.height != null ? 2 : 0) + (row.width != null || row.max_width != null ? 1 : 0);
+  const best = [...pool].sort((a, b) => score(b) - score(a))[0];
+  return best ?? { ...selected, price: null };
+}
+
+/**
+ * Dropdown choices of one wall: one entry per Custom panel (not per price row).
+ * Panels mapped only to other regions are hidden unless already selected.
+ */
+export function getCustomWallChoices({ panelPricing = [], panelTypes = [], panelPriceRegions = {}, regionId = null, locationType, span, height, selectedId = null }) {
+  const groups = new Map();
+  for (const row of getCustomWallOptions({ panelPricing, panelTypes, locationType })) {
+    const key = customPanelKey(row);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  const inRegion = (row) => {
+    const ids = panelPriceRegions?.[String(row.panel_pricing_id)] ?? [];
+    return ids.length === 0 || (regionId != null && ids.some((id) => Number(id) === Number(regionId)));
+  };
+  const visible = [...groups.values()].filter((rows) =>
+    rows.some(inRegion) || rows.some((r) => String(r.panel_pricing_id) === String(selectedId)));
+  return visible.map((rows) => {
+    const row = rows[0];
+    const siding = deriveCustomSidingStyle(row);
+    const sameName = visible.filter((other) => normName(other[0].option_name) === normName(row.option_name)).length > 1;
+    const resolved = resolveCustomWallRow({ panelPricing, panelPriceRegions, regionId, panelPricingId: row.panel_pricing_id, span, height });
+    const sidingText = sameName && siding ? ` (${siding.charAt(0).toUpperCase()}${siding.slice(1)})` : "";
+    return { ...row, label: `${row.label}${sidingText}${resolved?.price == null ? " - price not set" : ""}` };
+  });
+}
+
 // Parse a feet token used in custom panel names ("3", "1 1/2", "1/2", "1.5")
 // into decimal feet ("1 1/2" → 1.5). Returns null when unparseable.
 function parseFeetToken(token) {
@@ -433,10 +550,30 @@ export function deriveCustomSidingStyle(row) {
   return null;
 }
 
+/**
+ * Resolve a style's default walls ({ front: "gable", left: "top_3", ... }) to
+ * Custom wall selections ({ [location_id]: panel_pricing_id }). Horizontal
+ * siding is preferred. A wall without a matching row stays open.
+ */
+export function resolveDefaultWallSelections({ walls = {}, panelLocations = [], panelPricing = [], panelTypes = [] }) {
+  const result = {};
+  for (const loc of panelLocations) {
+    const name = String(loc.name ?? "").toLowerCase();
+    const wallKey = ["front", "back", "left", "right"].find((k) => name.includes(k));
+    const target = wallKey ? walls[wallKey] : null;
+    if (!target) continue;
+    const rows = getCustomWallOptions({ panelPricing, panelTypes, locationType: loc.location_type })
+      .filter((row) => deriveCustomRenderType(row) === target);
+    const row = rows.find((r) => deriveCustomSidingStyle(r) === "horizontal") ?? rows[0];
+    if (row) result[loc.location_id] = row.panel_pricing_id;
+  }
+  return result;
+}
+
 // ─── LEAN-TO CUSTOM WALLS ───────────────────────────────────
 // Lean-to "Customize by Wall" can pick a metal_m_panel_pricing Custom row per
 // wall (same rows as the center section). Stored on the lean-to as
-// customWalls: { [wallKey]: panel_pricing_id }; priced flat from `price`
+// customWalls: { [wallKey]: panel_pricing_id }; priced by the lean-to's size and region
 // only while the lean-to's wall mode is "custom".
 
 /** Building-relative name of a lean-to wall (matches the configurator UI). */
@@ -454,13 +591,17 @@ export function leantoWallLabel(sideKey, wallKey) {
  * Priced custom wall rows of a lean-to: [{ wallKey, row, price }] for each
  * wall with a selected panel. Empty unless the lean-to is in "custom" mode.
  */
-export function leantoCustomWallItems(lt, panelPricing = []) {
+export function leantoCustomWallItems(lt, { panelPricing = [], panelPriceRegions = {}, regionId = null } = {}) {
   if (!lt || lt.wallMode !== "custom") return [];
   const out = [];
   for (const wallKey of ["outer", "left_end", "right_end"]) {
     const id = lt.customWalls?.[wallKey];
     if (id == null || id === "") continue;
-    const row = (panelPricing ?? []).find((r) => String(r.panel_pricing_id) === String(id));
+    const row = resolveCustomWallRow({
+      panelPricing, panelPriceRegions, regionId, panelPricingId: id,
+      span: wallKey === "outer" ? lt.length_ft ?? lt.width_ft : lt.width_ft,
+      height: lt.height_ft,
+    });
     if (row) out.push({ wallKey, row, price: Number(row.price ?? 0) });
   }
   return out;
@@ -573,42 +714,67 @@ export function resolveDefaultAddOns(features = [], options = [], addonDefaults 
  * Namespaced item IDs prevent collisions with metal_s_door_window_item IDs.
  * Legacy rows are retained only when no active Windows feature is available.
  */
-export function mergeActiveWindowOptions(doorWindowItems = [], features = [], options = []) {
-  const source = doorWindowItems ?? [];
-  const windowsFeature = (features ?? []).find(
-    (feature) => feature?.is_active !== false && normalizeFeatureKey(feature?.name) === "windows"
+export function mergeActiveWindowOptions(doorWindowItems = [], features = [], options = [], regionId = undefined) {
+  const windowsMerged = mergeFeatureOptions(doorWindowItems ?? [], features, options, ["windows"], "window", regionId);
+  // Frameouts follow the same rule. "Custom Frameout" is a separate feature
+  // (priced by size range) and is not listed here.
+  return mergeFeatureOptions(windowsMerged, features, options, ["frameout", "frame out"], "frameout", regionId);
+}
+
+// Swap the legacy rows of one item type for the options of its active feature.
+// regionId: undefined = no region filter; null = no region selected yet.
+function mergeFeatureOptions(source, features, options, featureKeys, itemType, regionId) {
+  const feature = (features ?? []).find(
+    (f) => f?.is_active !== false && featureKeys.includes(normalizeFeatureKey(f?.name))
   );
-  if (!windowsFeature) return source;
+  if (!feature) return source;
 
-  const activeWindows = (options ?? [])
-    .filter((option) => option?.feature_id === windowsFeature.feature_id && option?.is_active !== false && option?.option_id != null)
-    .map((option) => ({
-      item_id: `feature-option:${option.option_id}`,
-      option_id: option.option_id,
-      feature_id: option.feature_id,
-      name: option.name,
-      price: Number(option.price ?? 0),
-      item_type: "window",
-      sort_order: option.sort_order ?? 0,
-      source: "metal_s_feature_option",
-    }));
+  let rows = (options ?? []).filter(
+    (option) => option?.feature_id === feature.feature_id && option?.is_active !== false && option?.option_id != null
+  );
+  if (regionId !== undefined) rows = optionsForRegion(rows, regionId);
+  const activeOptions = rows.map((option) => ({
+    item_id: `feature-option:${option.option_id}`,
+    option_id: option.option_id,
+    feature_id: option.feature_id,
+    name: option.name,
+    price: Number(option.price ?? 0),
+    item_type: itemType,
+    sort_order: option.sort_order ?? 0,
+    source: "metal_s_feature_option",
+  }));
 
-  // Insert the active options where the legacy window group appeared so the
+  // Insert the active options where the legacy group appeared so the
   // Doors & Windows tab keeps its existing card order.
   const merged = [];
   let inserted = false;
   for (const item of source) {
-    if (String(item?.item_type ?? "").toLowerCase() === "window") {
+    if (String(item?.item_type ?? "").toLowerCase() === itemType) {
       if (!inserted) {
-        merged.push(...activeWindows);
+        merged.push(...activeOptions);
         inserted = true;
       }
     } else {
       merged.push(item);
     }
   }
-  if (!inserted) merged.push(...activeWindows);
+  if (!inserted) merged.push(...activeOptions);
   return merged;
+}
+
+// Rows offered in a region: mapped to it, or with no region mapping at all.
+// Same name twice → the row mapped to the region wins. Keeps the row order.
+function optionsForRegion(rows, regionId) {
+  const byName = new Map();
+  for (const row of rows) {
+    const regionIds = (row.metal_m_region_feature_option ?? []).map((m) => String(m.region_id));
+    const isMatch = regionId != null && regionIds.includes(String(regionId));
+    if (regionIds.length > 0 && !isMatch) continue;
+    const key = String(row.name ?? "").trim().toLowerCase();
+    const prev = byName.get(key);
+    if (!prev || (isMatch && !prev.isMatch)) byName.set(key, { row, isMatch });
+  }
+  return [...byName.values()].map((entry) => entry.row);
 }
 
 /**
@@ -656,20 +822,7 @@ export function resolveDefaultOpenings(doorWindowItems = [], openingSpecs = []) 
   return result;
 }
 
-/**
- * Total flat price for the selected custom wall panels.
- * wallSelections: { [location_id]: panel_pricing_id }
- */
-export function calcCustomTotalWallPrice(wallSelections, panelLocations, panelPricing) {
-  let total = 0;
-  for (const loc of panelLocations ?? []) {
-    const selectedId = wallSelections?.[loc.location_id];
-    const row = findCustomWallRow(panelPricing, selectedId);
-    if (!row) continue;
-    total += Number(row.price ?? 0);
-  }
-  return total;
-}
+
 
 /**
  * Look up flat wall prices from metal_m_panel_pricing using each wall's own
@@ -793,7 +946,7 @@ export function lookupWallPanelPrices({ panelPricing = [], panelTypes = [], pane
  * Region preference: region-linked rows win over unrestricted rows, then exact
  * siding style over wildcard, then exact height over wildcard.
  */
-export function lookupWallPanelPrice({ panelPricing = [], panelTypes = [], panelPriceRegions = {}, featureId, regionId, locationType = "end", keyword = "closed", width, height, sidingStyle = "", roundUpSpan = false }) {
+export function lookupWallPanelPrice({ panelPricing = [], panelTypes = [], panelPriceRegions = {}, featureId, regionId, locationType = "end", keyword = "closed", width, height, sidingStyle = "", roundUpSpan = false, prorate = false }) {
   let span = Number(width);
   const h = Number(height);
   const rid = regionId == null || regionId === "" ? null : Number(regionId);
@@ -875,7 +1028,13 @@ export function lookupWallPanelPrice({ panelPricing = [], panelTypes = [], panel
   const exact = pool.find((row) => row.height != null && Number(row.height) === h);
   if (exact) pool = [exact];
 
-  return Number(pool[0].price ?? 0);
+  const price = Number(pool[0].price ?? 0);
+  // prorate: charge only the part of the row's full width that is used
+  // (a 15' wall on a 0-20' row = 15/20 of its price).
+  const fullWidth = Number(pool[0].max_width ?? pool[0].width);
+  const usedWidth = Number(width);
+  if (prorate && usedWidth > 0 && fullWidth > usedWidth) return round2((price * usedWidth) / fullWidth);
+  return price;
 }
 
 // ─── FEATURE RATE LOOKUP (metal_m_feature_rate) ─────────────
@@ -999,7 +1158,13 @@ export function formatColorLabel(name, value) {
 // "top_N" | "ext_gable_N"). Wainscot additionally needs full-height cladding —
 // the two-tone lower band renders only on enclosed walls, not on gable wedges
 // or partial top/ext-gable strips.
-export function isColorGroupVisible(group, walls) {
+// The roll-up door color group: 3D Part "rollup_door", or named like one.
+export function isRollupColorGroup(group) {
+  return [group?.render_target, group?.name].some((v) => /roll[\s_-]?up|garage[\s_-]?door/i.test(String(v ?? "")));
+}
+
+export function isColorGroupVisible(group, walls, { hasRollupDoor = false } = {}) {
+  if (isRollupColorGroup(group)) return hasRollupDoor;
   const target = String(group?.render_target ?? "").toLowerCase();
   const name = String(group?.name ?? "").toLowerCase();
   const isWainscot = target === "two_tone" || /wainscot|two[- ]?tone/.test(name);

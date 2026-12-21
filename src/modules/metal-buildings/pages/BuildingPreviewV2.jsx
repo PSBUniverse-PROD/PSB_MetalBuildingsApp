@@ -6,15 +6,18 @@
 
 import { Canvas, useThree, useFrame } from "@react-three/fiber";
 import { OrbitControls, Line, Html } from "@react-three/drei";
-import { useMemo, useRef, useEffect, useState, useCallback } from "react";
+import { createContext, useContext, useMemo, useRef, useEffect, useState, useCallback } from "react";
 import * as THREE from "three";
-import { createRibPanelGeometry, createRidgeCapGeometry, ribHeightAtSlopeDist } from "../3d/roof/ribPanelGeometry";
+import { createRibPanelGeometry, createRidgeCapGeometry, ribHeightAtSlopeDist, RIB_MAX_HEIGHT } from "../3d/roof/ribPanelGeometry";
 import { WalkInDoor, PrehungExteriorDoor, PrehungLightDoor, SteelDoor, RollupDoor, Window, SinglePaneGridWindow, Frameout, Vent } from "../3d";
 import { getStyleProfile } from "../data/styleProfiles";
-import { parseOpening } from "../data/openings";
+import { parseOpening, doorSwingOf, rollupCornersOf } from "../data/openings";
 import FloorPlanSvg, { isEnclosedWall } from "../components/FloorPlanSvg";
+import { buildLegendEntries, ORDER_FORM_COMPANY } from "../components/orderForm.utils";
+import { Modal, Button } from "@/shared/components/ui";
+import "../components/orderForm.css"; // legend styles shared with the printed floor plan
 import { getLeanToStorageDepthFt, isLeanToWithStorage } from "../data/leanToStorage";
-import { createWallRibTexture, WALL_RIB_TILE } from "../3d/shared/wallRibTexture";
+import { createWallSidingTexture, WALL_RIB_TILE } from "../3d/shared/wallRibTexture";
 import { setupEnvironment, SKYBOX_RADIUS, SUN_INTENSITY, skyboxRadiusFor } from "../3d/environment";
 import AppIcon from "@/shared/components/ui/AppIcon";
 
@@ -23,6 +26,10 @@ import AppIcon from "@/shared/components/ui/AppIcon";
 // "home" camera distance, so 90% pulls the camera back slightly for margin. Used by
 // both the initial camera framing and ViewerControlBridge's baseDist reference.
 const DEFAULT_ZOOM = 0.9;
+// Auto-fit: 100% zoom frames the building's bounding sphere (footprint incl.
+// lean-tos/extensions × roof peak) in the narrower of the vertical/horizontal
+// FOV, times this factor (< 1 = tighter, since a sphere overestimates a box).
+const FIT_MARGIN = 0.9;
 
 // ═══════════════════════════════════════════════════════════
 // PARAMETRIC METAL BUILDING — ONE ENGINE, STYLE RULES
@@ -253,7 +260,12 @@ export default function BuildingPreview({
   // "vertical" keeps the ribs running down the slope (default).
   roofPanelDir = "vertical",
   roofColor = "#cc0000", wallColor = "#e0e0e0", twoToneColor = null, trimColor = TRIM_COLOR, storage = null,
+  // Roll-up door curtain color (hex); null = the default white door.
+  rollupDoorColor = null,
   leantos = [], openings = {},
+  // Straight Roof Barn: outer eave height (ft) of the one roof over the center
+  // and both side lean-tos; null = every lean-to has its own roof.
+  straightEaveFt = null,
   // Rain gutters — driven by the configurator's Gutters / Rain Gutters /
   // Number of Downspouts selections: "none" | "left" | "right" | "both".
   gutters = "none", downspoutCount = 0,
@@ -262,9 +274,11 @@ export default function BuildingPreview({
   // carried by outer posts (Loafing Shed).
   roofExtension = 0,
   onCaptureReady = null,
+  // Title printed at the top of each page of the perspective PDF.
+  pdfTitle = "",
   // Opening interaction (ConfiguratorViewV1): drag-to-move + selection for
   // dimension callouts. Omitted → openings render statically (V2 unchanged).
-  onMoveOpening = null, onSelectOpening = null, selectedOpening = null,
+  onMoveOpening = null, onSelectOpening = null, onDeleteOpening = null, selectedOpening: pickedOpening = null,
   // Doors & Windows wall picking: { section, wall } descriptors.
   onWallSelect = null, selectedWall = null,
 }) {
@@ -287,6 +301,29 @@ export default function BuildingPreview({
   const grid = useMemo(
     () => computeGrid(width, length, height, pitch, roofOverhang, frontHeightFt),
     [width, length, height, pitch, roofOverhang, frontHeightFt]
+  );
+
+  // One roof across the full width: the frame, roof, trim and gutters use this
+  // wider grid. Otherwise it is the center's own grid.
+  const straight = straightEaveFt != null && !grid.monoSlope;
+  const straightLeft = straight ? leantos.find((lt) => lt.side_key === "left") : null;
+  const straightRight = straight ? leantos.find((lt) => lt.side_key === "right") : null;
+  const spanFt = width + (straightLeft?.width_ft ?? 0) + (straightRight?.width_ft ?? 0);
+  const roofGrid = useMemo(
+    () => (straight ? computeGrid(spanFt, length, straightEaveFt, pitch, roofOverhang) : grid),
+    [straight, spanFt, length, straightEaveFt, pitch, roofOverhang, grid]
+  );
+  // The wide roof's side walls are the lean-tos' outer walls.
+  const outerWall = (lt) => {
+    if (isLeanToWithStorage(lt)) return true;
+    const v = lt?.walls?.outer;
+    return v && v !== "open" ? v : false;
+  };
+  const straightLeftWall = straight ? outerWall(straightLeft) : false;
+  const straightRightWall = straight ? outerWall(straightRight) : false;
+  const straightWalls = useMemo(
+    () => ({ left: straightLeftWall, right: straightRightWall }),
+    [straightLeftWall, straightRightWall]
   );
 
   const { w, l, h } = grid;
@@ -318,6 +355,28 @@ export default function BuildingPreview({
     () => (storageActive ? { ...walls, [storageLoc]: false } : walls),
     [walls, storageActive, storageLoc]
   );
+  // WallPanels only: an end wall with a front/back lean-to always closes its
+  // gable triangle (the lean-to's fascia only covers attach → eave). Open →
+  // "gable"; a "top_N" strip → "ext_gable_N"; clad/gable ends unchanged.
+  const cladWalls = useMemo(() => {
+    let next = panelWalls;
+    for (const side of ["front", "back"]) {
+      if (storageActive && storageLoc === side) continue;
+      if (!(leantos ?? []).some((lt) => lt?.side_key === side)) continue;
+      const v = panelWalls[side];
+      let upgraded = null;
+      if (!v || v === "open") upgraded = "gable";
+      else if (typeof v === "string" && v.startsWith("top_")) upgraded = `ext_gable_${v.slice("top_".length)}`;
+      if (upgraded) next = { ...next, [side]: upgraded };
+    }
+    return next;
+  }, [panelWalls, leantos, storageActive, storageLoc]);
+  // Ends closed above a lean-to use the ribbed (horizontal) wall siding so the
+  // gable matches the lean-to's fascia below it.
+  const ribEnds = useMemo(() => ({
+    front: cladWalls.front !== panelWalls.front,
+    back: cladWalls.back !== panelWalls.back,
+  }), [cladWalls, panelWalls]);
   const allLeantos = leantos;
   // Total footprint: center width + side lean-tos (camera framing / floor)
   const leantoTotalW = allLeantos
@@ -354,9 +413,26 @@ export default function BuildingPreview({
   const viewFootprint = MIRROR_X < 0
     ? { ...footprint, minX: -footprint.maxX, maxX: -footprint.minX }
     : footprint;
-  const homeDir = [-camDist * 0.64, h * 0.68, -camDist * 0.77];
+  // homeSide "left" (Loafing Shed): look from the front-LEFT corner instead.
+  const homeX = getPreset(roofStyle).homeSide === "left" ? MIRROR_X * -1 : MIRROR_X;
+  const homeDir = [homeX * camDist * 0.64, h * 0.68, -camDist * 0.77];
   const camTarget = [viewCenter.x, h / 2, viewCenter.z];
   const defaultCamPos = camTarget.map((t, i) => t + (homeDir[i] - t) / DEFAULT_ZOOM);
+  // Auto-fit box — whole footprint (center + lean-tos + roof extensions) and
+  // the roof-peak height. ViewerControlBridge sizes the home distance from it.
+  const fitBox = useMemo(() => ({
+    sizeX: footprint.maxX - footprint.minX,
+    sizeY: grid.monoSlope ? h : h + (grid.roofPeak || 0),
+    sizeZ: footprint.maxZ - footprint.minZ,
+  }), [footprint, grid.monoSlope, grid.roofPeak, h]);
+  // Order Form captures: the whole building's WORLD box (mirrored on X like
+  // the scene) — footprint incl. lean-tos / roof extensions, up to the peak.
+  const captureBounds = useMemo(() => {
+    const xs = MIRROR_X < 0
+      ? { minX: -footprint.maxX, maxX: -footprint.minX }
+      : { minX: footprint.minX, maxX: footprint.maxX };
+    return { ...xs, minZ: footprint.minZ, maxZ: footprint.maxZ, maxY: fitBox.sizeY };
+  }, [footprint, fitBox.sizeY]);
 
   // ─── VIEWER TOOLBAR plumbing ──────────────────────────────
   // apiRef: camera operations exposed by ViewerControlBridge (inside Canvas).
@@ -367,6 +443,243 @@ export default function BuildingPreview({
   // TopViewFloorPlan) — non-null only while the floor-plan overlay is
   // mounted, so the viewer's zoom UI routes to the plan in Top View.
   const planApiRef = useRef(null);
+  // Perspective PDF: ViewCaptureBridge fills this with its captureViews().
+  const perspectiveCaptureRef = useRef(null);
+  // Download PDF modal: optional customer name printed in the PDF header.
+  const [pdfModalOpen, setPdfModalOpen] = useState(false);
+  const [pdfCustomerName, setPdfCustomerName] = useState("");
+  const [pdfBusy, setPdfBusy] = useState(false);
+  // Hidden drafting floor plan (rendered below) — rasterized for the PDF.
+  const pdfPlanSvgRef = useRef(null);
+  const floorPlanToPng = useCallback(async () => {
+    const svg = pdfPlanSvgRef.current;
+    const vb = svg?.viewBox?.baseVal;
+    if (!svg || !vb || !vb.width || !vb.height) return null;
+    const pxW = 2000;
+    const pxH = Math.round(pxW * (vb.height / vb.width));
+    const clone = svg.cloneNode(true);
+    clone.setAttribute("width", String(pxW));
+    clone.setAttribute("height", String(pxH));
+    clone.removeAttribute("style");
+    // The Openings schedule and the scale key move into the PDF's boxes:
+    // read the schedule lines (first <text> is the "OPENINGS" title), then
+    // remove both from the drawing image.
+    const schedGroup = clone.querySelector('[data-pdf="schedule"]');
+    const schedule = schedGroup
+      ? Array.from(schedGroup.querySelectorAll("text")).slice(1).map((t) => t.textContent ?? "")
+      : [];
+    schedGroup?.remove();
+    clone.querySelector('[data-pdf="scale-key"]')?.remove();
+    const markup = new XMLSerializer().serializeToString(clone);
+    const img = new Image();
+    img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(markup)}`;
+    await img.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = pxW;
+    canvas.height = pxH;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, pxW, pxH);
+    ctx.drawImage(img, 0, 0, pxW, pxH);
+    return { image: canvas.toDataURL("image/png"), schedule };
+  }, []);
+
+  const downloadPerspectivePdf = useCallback(async (customerName = "") => {
+    // Same 5 views as the Order Form's Building Images page.
+    const shots = perspectiveCaptureRef.current?.();
+    if (!shots?.length) return;
+    let plan = null;
+    try { plan = await floorPlanToPng(); } catch { plan = null; }
+    // Same entries as Top View / the Order Form legend (only symbols in use).
+    // Scale key as the last legend row (as in Top View).
+    const legend = [...buildLegendEntries({ walls, openings, leantos: allLeantos }), { symbol: "scale", label: "= 1'-0\"" }];
+    const raw = plan?.image ? [...shots, { caption: "Floor Plan", image: plan.image, legend, schedule: plan.schedule }] : shots;
+    // Remove the empty background around each picture so it can be centered.
+    const pages = await Promise.all(raw.map(async (s) => {
+      try { return { ...s, image: await trimImageWhitespace(s.image) }; } catch { return s; }
+    }));
+
+    const { jsPDF } = await import("jspdf");
+    const doc = new jsPDF({ orientation: "landscape", unit: "pt", format: "letter" });
+    const pageW = doc.internal.pageSize.getWidth();
+    const pageH = doc.internal.pageSize.getHeight();
+    const margin = 36;
+    const pad = 8;
+    const boxW = pageW - margin * 2;
+
+    // Order Form header: logo (459×249) + optional customer name under it,
+    // company block on the right, gray rule under both.
+    let logo = null;
+    try {
+      const blob = await (await fetch(WATERMARK_LOGO_URL)).blob();
+      logo = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+      });
+    } catch { logo = null; }
+    const logoW = 120;
+    const logoH = logoW * (249 / 459);
+    const topMargin = 16; // smaller gap above the logo than the side margins
+    const subtitleY = topMargin + logoH + 12;
+    const ruleY = subtitleY + 9;
+    const company = ORDER_FORM_COMPANY;
+    const companyLines = [company.street, company.cityStateZip, company.phone, company.email];
+
+    const titleY = ruleY + 20;
+    const captionY = ruleY + 38;
+    const top = ruleY + 48;
+    const bottomMargin = 20;
+    const boxH = pageH - bottomMargin - top;
+
+    pages.forEach((shot, i) => {
+      if (i > 0) doc.addPage();
+
+      // ── Header (same as the Order Form) ──
+      if (logo) doc.addImage(logo, "PNG", margin, topMargin, logoW, logoH, undefined, "FAST");
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(9);
+      doc.setTextColor(0);
+      if (customerName) {
+        doc.setFontSize(10);
+        doc.text(`Customer: ${customerName}`, margin, subtitleY);
+      }
+
+      const rightX = pageW - margin;
+      const lineH = 13;
+      // Bottom-aligned with the subtitle: email on the last line.
+      const firstLineY = subtitleY - lineH * companyLines.length;
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(11);
+      doc.text(company.name, rightX, firstLineY, { align: "right" });
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(10);
+      companyLines.forEach((line, n) => {
+        doc.text(line, rightX, firstLineY + lineH * (n + 1), { align: "right" });
+      });
+
+      doc.setDrawColor(150);
+      doc.setLineWidth(1);
+      doc.line(margin, ruleY, pageW - margin, ruleY);
+
+      // ── Building title + page number ──
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(13);
+      doc.text(pdfTitle || "Building Views", margin, titleY);
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(9);
+      doc.text(`Page ${i + 1} of ${pages.length}`, rightX, titleY, { align: "right" });
+
+      // ── Caption ──
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(12);
+      doc.text(shot.caption, margin, captionY);
+      doc.setFont("helvetica", "normal");
+
+      // ── Picture placement area (whole content area by default) ──
+      const props = doc.getImageProperties(shot.image);
+      const isPlan = !!shot.legend?.length;
+      const imgPad = isPlan ? 0 : pad; // floor plan: no inner padding
+      const fitScale = (aw, ah) => Math.min((aw - imgPad * 2) / props.width, (ah - imgPad * 2) / props.height);
+      let area = { x: margin, w: boxW, h: boxH };
+
+      // ── Floor plan: Symbol Legend + Openings boxes, laid out either as a
+      //    right column (stacked) or a row below (side by side) — whichever
+      //    leaves the bigger plan ──
+      if (isPlan) {
+        const colW = 270;
+        const gap = 12;
+        const titleH = 12;
+        const rowH = 12;
+        const legRows = Math.ceil(shot.legend.length / 2);
+        const schedRows = shot.schedule?.length ?? 0;
+        const legH = titleH + legRows * rowH + 6;
+        const schedH = schedRows ? titleH + schedRows * rowH + 6 : 0;
+        const stackH = legH + (schedRows ? gap + schedH : 0);
+        const rowFrameH = Math.max(legH, schedH);
+
+        const sideScale = stackH <= boxH ? fitScale(boxW - colW - gap, boxH) : 0;
+        const belowScale = fitScale(boxW, boxH - rowFrameH - gap);
+        const useSide = sideScale >= belowScale;
+
+        const drawFrame = (x, y, w, h, title) => {
+          doc.setDrawColor(0);
+          doc.setLineWidth(1);
+          doc.rect(x, y, w, h);
+          doc.setFillColor(0);
+          doc.rect(x, y, w, titleH, "F");
+          doc.setTextColor(255);
+          doc.setFont("helvetica", "bold");
+          doc.setFontSize(7.5);
+          doc.text(title, x + 5, y + 8.5);
+          doc.setTextColor(0);
+        };
+        const rowY = (y, n) => y + titleH + 3 + n * rowH + rowH / 2;
+        const drawLegend = (x, y, h) => {
+          drawFrame(x, y, colW, h, "SYMBOL LEGEND");
+          doc.setFont("helvetica", "bold");
+          doc.setFontSize(7.5);
+          shot.legend.forEach((entry, n) => {
+            const cx = x + 5 + (n % 2) * (colW / 2);
+            const cy = rowY(y, Math.floor(n / 2));
+            drawLegendSwatch(doc, entry.symbol, cx, cy);
+            doc.text(entry.label, cx + 24, cy + 2.5);
+          });
+        };
+        const drawSchedule = (x, y, h) => {
+          drawFrame(x, y, colW, h, "OPENINGS");
+          doc.setFont("helvetica", "normal");
+          doc.setFontSize(7.5);
+          shot.schedule.forEach((line, n) => {
+            const fitted = doc.splitTextToSize(line, colW - 10)[0] ?? line;
+            doc.text(fitted, x + 5, rowY(y, n) + 2.5);
+          });
+        };
+
+        const colX = margin + boxW - colW;
+        if (useSide) {
+          // Right column, bottom-aligned: Legend above Openings.
+          const y0 = top + boxH - stackH;
+          drawLegend(colX, y0, legH);
+          if (schedRows) drawSchedule(colX, y0 + legH + gap, schedH);
+          area = { x: margin, w: boxW - colW - gap, h: boxH };
+        } else {
+          // Row below, same height and top edge: Legend left, Openings right.
+          const y0 = top + boxH - rowFrameH;
+          drawLegend(margin, y0, rowFrameH);
+          if (schedRows) drawSchedule(colX, y0, rowFrameH);
+          area = { x: margin, w: boxW, h: boxH - rowFrameH - gap };
+        }
+        doc.setFont("helvetica", "normal");
+      }
+
+      // ── Picture centered (both ways) in its area — no box ──
+      const scale = fitScale(area.w, area.h);
+      const w = props.width * scale;
+      const h = props.height * scale;
+      doc.addImage(shot.image, "PNG", area.x + (area.w - w) / 2, top + (area.h - h) / 2, w, h, undefined, "FAST");
+    });
+    // psb_buildingview_<customer>_<YYYYMMDD_HHMMSS>.pdf (customer part skipped
+    // when blank; characters not allowed in file names become "_").
+    const now = new Date();
+    const two = (n) => String(n).padStart(2, "0");
+    const stamp = `${now.getFullYear()}${two(now.getMonth() + 1)}${two(now.getDate())}_${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}`;
+    const customerPart = String(customerName ?? "")
+      .trim()
+      .replace(/[^A-Za-z0-9-]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+    doc.save(`psb_buildingview_${customerPart ? `${customerPart}_` : ""}${stamp}.pdf`);
+  }, [pdfTitle, floorPlanToPng, walls, openings, allLeantos]);
+  const confirmPdfDownload = async () => {
+    setPdfBusy(true);
+    try {
+      await downloadPerspectivePdf(pdfCustomerName.trim());
+      setPdfModalOpen(false);
+    } finally {
+      setPdfBusy(false);
+    }
+  };
   const histRef = useRef({ stack: [], index: -1 });
   const [hist, setHist] = useState({ stack: [], index: -1 });
   // Display toggles consumed by the scene (shadows / labels / watermark) and
@@ -382,6 +695,8 @@ export default function BuildingPreview({
   // View-mode toggle (3D / Top View) — top-left of the viewport (reference
   // design). Tracks which camera mode the segmented control is showing.
   const [viewMode, setViewMode] = useState("3d"); // "3d" | "top"
+  // Top View covers the 3D scene: no selection there, so no keyboard edits.
+  const selectedOpening = viewMode === "top" ? null : pickedOpening;
   // Return to the default (home) view when a lean-to / wall focus ends
   // (highlightedWall goes from a value to null): switching tab, back to
   // Center, removing or collapsing the lean-to. Skipped in Top View.
@@ -426,6 +741,18 @@ export default function BuildingPreview({
     if (performance.now() - lastOpeningDragEnd > 350) onSelectOpening?.(null, null);
   }, [onSelectOpening]);
 
+  // Delete / Backspace removes the selected opening.
+  useEffect(() => {
+    if (!selectedOpening || !onDeleteOpening) return undefined;
+    const onKey = (e) => {
+      if ((e.key !== "Delete" && e.key !== "Backspace") || e.repeat || ignoreShortcut(e)) return;
+      e.preventDefault();
+      onDeleteOpening(selectedOpening.wall, selectedOpening.idx);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectedOpening, onDeleteOpening]);
+
   return (
     <div style={{ width: "100%", height: "100%", minHeight: 400, background: "var(--psb-bg)", position: "relative" }}>
       <Canvas camera={{ position: defaultCamPos, fov: 50, near: 0.25, far: 1000 }} shadows gl={{ preserveDrawingBuffer: true }} onPointerMissed={handleCanvasMissed}>
@@ -465,9 +792,11 @@ export default function BuildingPreview({
             other presets = solid color / gradient backdrop; Default = white. */}
         <SceneEnvironment topView={viewMode === "top"} active={display.background === "backyard"}
           presetId={display.background || "default"} maxDim={maxDim} />
-        <ViewerControlBridge apiRef={apiRef} planApiRef={planApiRef} onNavSnapshot={handleNavSnapshot} maxDim={maxDim} grid={grid} center={viewCenter} />
+        <ViewerControlBridge apiRef={apiRef} planApiRef={planApiRef} onNavSnapshot={handleNavSnapshot} maxDim={maxDim} grid={grid} center={viewCenter} homeX={homeX}
+          fitBox={fitBox} autoFit={viewMode !== "top" && !highlightedWall} />
 
         {/* Building (mirrored on X — see MIRROR_X): Left shows on the viewer's left. */}
+        <RollupDoorColorContext.Provider value={rollupDoorColor}>
         <group scale={[MIRROR_X, 1, 1]}>
         <InstallationSurface footprint={footprint} surface={installationSurface} />
         {grid.monoSlope ? (
@@ -475,24 +804,29 @@ export default function BuildingPreview({
           <MonoSlopeBuilding grid={grid} roofStyle={roofStyle} trimColor={trimColor} roofColor={roofColor} wallColor={wallColor} twoToneColor={twoToneColor} walls={panelWalls} sidingDirection={sidingDirection} wallSiding={wallSiding} roofDir={roofDir} roofExtension={roofExtension} />
         ) : (
           <>
-            <FrameSystem grid={grid} roofStyle={roofStyle} walls={frameWalls} openings={openings} />
-            <RoofSystem grid={grid} roofColor={roofColor} roofStyle={roofStyle} walls={walls} roofDir={roofDir} />
-            <WallPanels grid={grid} walls={panelWalls} wallColor={wallColor} twoToneColor={twoToneColor} sidingDirection={sidingDirection} wallSiding={wallSiding} verticalSiding={isStepDown} openings={openings} />
-            <TrimSystem grid={grid} roofStyle={roofStyle} trimColor={trimColor} />
+            <FrameSystem grid={roofGrid} roofStyle={roofStyle} walls={straight ? straightWalls : frameWalls} openings={straight ? NO_OPENINGS : openings} kneeBraceFt={straight ? 2 : null} />
+            {straight && <StraightRoofInnerFrame grid={grid} pitch={pitch} walls={frameWalls} openings={openings} />}
+            <RoofSystem grid={roofGrid} roofColor={roofColor} roofStyle={roofStyle} walls={straight ? straightWalls : walls} roofDir={roofDir} />
+            <WallPanels grid={grid} walls={cladWalls} ribEnds={ribEnds} wallColor={wallColor} twoToneColor={twoToneColor} sidingDirection={sidingDirection} wallSiding={wallSiding} verticalSiding={isStepDown} openings={openings} />
+            <TrimSystem grid={roofGrid} roofStyle={roofStyle} trimColor={trimColor} />
           </>
         )}
-        <StorageSystem grid={grid} storage={storage} walls={walls} wallColor={wallColor} twoToneColor={twoToneColor} sidingDirection={sidingDirection} verticalSiding={isStepDown} onWallSelect={onWallSelect} selectedWall={selectedWall} onMoveOpening={onMoveOpening} onSelectOpening={onSelectOpening} selectedOpening={selectedOpening} />
+        <StorageSystem grid={grid} trimColor={trimColor} storage={storage} walls={walls} wallColor={wallColor} twoToneColor={twoToneColor} sidingDirection={sidingDirection} verticalSiding={isStepDown} onWallSelect={onWallSelect} selectedWall={selectedWall} onMoveOpening={onMoveOpening} onSelectOpening={onSelectOpening} selectedOpening={selectedOpening} />
         {(onWallSelect || selectedWall) && <CenterWallSelection grid={grid} walls={panelWalls} onSelect={onWallSelect} selectedWall={selectedWall} />}
-        <GutterSystem grid={grid} roofStyle={roofStyle} walls={walls} sides={gutters} downspouts={downspoutCount} />
+        <GutterSystem grid={roofGrid} roofStyle={roofStyle} walls={straight ? straightWalls : walls} sides={gutters} downspouts={downspoutCount} />
         <WallOpenings grid={grid} openings={openings} wallColor={wallColor} onMoveOpening={onMoveOpening} onSelectOpening={onSelectOpening} selectedOpening={selectedOpening} />
         {allLeantos.map((lt, i) => (
-          <LeanToSystem key={`lt-${i}`} grid={grid} leanto={lt} hostWall={walls[lt.side_key]} roofColor={roofColor} wallColor={wallColor} trimColor={trimColor} siblingLeantos={allLeantos} roofOverhang={roofOverhang} roofDir={lt.roofPanelDir || roofDir} onWallSelect={onWallSelect} selectedWall={selectedWall} />
+          <LeanToSystem key={`lt-${i}`} grid={grid} straightEaveFt={straight && (lt === straightLeft || lt === straightRight) ? straightEaveFt : null} leanto={lt} hostWall={walls[lt.side_key]} roofColor={roofColor} wallColor={wallColor} trimColor={trimColor} siblingLeantos={allLeantos} roofOverhang={roofOverhang} roofDir={lt.roofPanelDir || roofDir} sidingDirection={sidingDirection} onWallSelect={onWallSelect} selectedWall={selectedWall} />
+        ))}
+        {wrapCornerSpecs(allLeantos).map((c) => (
+          <LeanToWrapCorner key={c.key} grid={grid} leanto={c.side} endLeanto={c.endLt} endSide={c.end} roofColor={roofColor} trimColor={trimColor} roofOverhang={roofOverhang} sideRoofDir={c.side.roofPanelDir || roofDir} endRoofDir={c.endLt.roofPanelDir || roofDir} />
         ))}
         {display.labels && <WallLabels grid={grid} />}
         </group>
+        </RollupDoorColorContext.Provider>
         {/* Outside the mirror so the logo text reads correctly. */}
         {display.watermark && <FloorWatermark footprint={viewFootprint} maxDim={maxDim} />}
-        <ViewCaptureBridge onCaptureReady={onCaptureReady} grid={grid} maxDim={maxDim} />
+        <ViewCaptureBridge onCaptureReady={onCaptureReady} captureRef={perspectiveCaptureRef} grid={grid} maxDim={maxDim} bounds={captureBounds} />
       </Canvas>
 
       {/* Top View — flat floor-plan overlay (idea-room mock) covering the
@@ -503,12 +837,47 @@ export default function BuildingPreview({
           walls={walls}
           openings={openings}
           leantos={allLeantos}
-          installationSurface={installationSurface}
-          footprint={footprint}
           apiRef={planApiRef}
           watermark={display.watermark}
         />
       )}
+
+      {/* Hidden drafting floor plan — only rasterized into the building views PDF. */}
+      <div aria-hidden="true" style={{ position: "absolute", left: 0, top: 0, width: 1, height: 1, overflow: "hidden", visibility: "hidden", pointerEvents: "none" }}>
+        <FloorPlanSvg
+          svgRef={pdfPlanSvgRef}
+          widthFt={grid.w / SCALE}
+          lengthFt={grid.l / SCALE}
+          walls={walls}
+          openings={openings}
+          leantos={allLeantos}
+          drafting
+        />
+      </div>
+
+      {/* Download PDF — optional customer name for the PDF header */}
+      <Modal
+        title="Download PDF"
+        show={pdfModalOpen}
+        onHide={() => { if (!pdfBusy) setPdfModalOpen(false); }}
+        footer={(
+          <>
+            <Button size="sm" variant="secondary" onClick={() => setPdfModalOpen(false)} disabled={pdfBusy}>Cancel</Button>
+            <Button size="sm" onClick={confirmPdfDownload} loading={pdfBusy}>Download PDF</Button>
+          </>
+        )}
+      >
+        <label className="form-label small mb-1" htmlFor="pdf-customer-name">Customer Name</label>
+        <input
+          id="pdf-customer-name"
+          className="form-control form-control-sm"
+          value={pdfCustomerName}
+          autoFocus
+          placeholder="Optional"
+          onChange={(e) => setPdfCustomerName(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && !pdfBusy) confirmPdfDownload(); }}
+        />
+      </Modal>
 
       {/* Floating viewer toolbar with flowing flyout panels */}
       <ViewerToolbar
@@ -520,6 +889,7 @@ export default function BuildingPreview({
         display={display}
         setDisplay={setDisplay}
         onViewModeChange={setViewMode}
+        onDownloadPdf={() => setPdfModalOpen(true)}
       />
 
       {/* Top-left 3D / Top View segmented toggle (reference design) */}
@@ -538,23 +908,142 @@ export default function BuildingPreview({
 // from fixed angles for the printed Order Form's Building Images page.
 // Wall orientation: front = -z, back = +z, left = -x, right = +x.
 
-function ViewCaptureBridge({ onCaptureReady, grid, maxDim }) {
+// Captured views: the building may fill this fraction of the frame on its
+// tighter axis; CAPTURE_PAD (scene units) is added around the footprint for
+// roof overhangs / trims.
+// Building views PDF: crop a PNG data URL to its content. Pixels that match
+// the top-left (background) color within `tol` are treated as empty. If the
+// background isn't plain (e.g. the Backyard photo), the picture is kept as is.
+// Building views PDF: one Symbol Legend swatch at (x, centered on cy), in pt.
+// Mirrors the .pof-legend-swatch--* styles in components/orderForm.css.
+function drawLegendSwatch(doc, symbol, x, cy) {
+  doc.setLineDashPattern([], 0);
+  switch (symbol) {
+    case "enclosed-wall":
+      doc.setFillColor(0);
+      doc.rect(x, cy - 2, 20, 4, "F");
+      break;
+    case "open-wall":
+      doc.setDrawColor(0);
+      doc.setLineWidth(2.2);
+      doc.setLineDashPattern([2, 2], 0);
+      doc.line(x, cy, x + 20, cy);
+      doc.setLineDashPattern([], 0);
+      break;
+    case "door":
+    case "rollup":
+      doc.setDrawColor(51);
+      doc.setFillColor(247);
+      doc.setLineWidth(0.75);
+      doc.rect(x, cy - 3, symbol === "rollup" ? 17 : 8, 6, "FD");
+      break;
+    case "window":
+      doc.setDrawColor(51);
+      doc.setLineWidth(0.75);
+      doc.line(x, cy - 2.25, x + 20, cy - 2.25);
+      doc.line(x, cy + 2.25, x + 20, cy + 2.25);
+      break;
+    case "scale": // one grid square
+      doc.setDrawColor(143);
+      doc.setFillColor(255);
+      doc.setLineWidth(0.75);
+      doc.rect(x, cy - 4.5, 9, 9, "FD");
+      break;
+    default: // vent / frameout: single line
+      doc.setDrawColor(51);
+      doc.setLineWidth(1.1);
+      doc.line(x, cy, x + 20, cy);
+  }
+}
+
+async function trimImageWhitespace(dataUrl, { tol = 18, margin = 12 } = {}) {
+  const img = new Image();
+  img.src = dataUrl;
+  await img.decode();
+  const W = img.naturalWidth;
+  const H = img.naturalHeight;
+  if (!W || !H) return dataUrl;
+  const canvas = document.createElement("canvas");
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0);
+  const px = ctx.getImageData(0, 0, W, H).data;
+  const [r0, g0, b0] = [px[0], px[1], px[2]];
+  let minX = W, minY = H, maxX = -1, maxY = -1;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4;
+      if (Math.abs(px[i] - r0) > tol || Math.abs(px[i + 1] - g0) > tol || Math.abs(px[i + 2] - b0) > tol) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < 0) return dataUrl; // nothing drawn
+  minX = Math.max(0, minX - margin);
+  minY = Math.max(0, minY - margin);
+  maxX = Math.min(W - 1, maxX + margin);
+  maxY = Math.min(H - 1, maxY + margin);
+  const cw = maxX - minX + 1;
+  const ch = maxY - minY + 1;
+  if (cw >= W * 0.98 && ch >= H * 0.98) return dataUrl; // no plain background
+  const out = document.createElement("canvas");
+  out.width = cw;
+  out.height = ch;
+  out.getContext("2d").drawImage(canvas, minX, minY, cw, ch, 0, 0, cw, ch);
+  return out.toDataURL("image/png");
+}
+
+const CAPTURE_FILL = 0.9;
+const CAPTURE_PAD = 0.25;
+
+function ViewCaptureBridge({ onCaptureReady, captureRef = null, grid, maxDim, bounds = null }) {
   const { camera, gl, scene } = useThree();
 
   useEffect(() => {
-    if (!onCaptureReady) return;
+    if (!onCaptureReady && !captureRef) return;
 
-    const captureViews = () => {
+    // customViews: optional [{ caption, dir }]; omitted → the default 5 views
+    // (Order Form Building Images and the building views PDF).
+    const captureViews = (customViews = null) => {
       const { h } = grid;
-      const dist = maxDim * 1.3;
-      const elev = dist * 0.5;
-      const lookTarget = new THREE.Vector3(0, h * 0.35, 0);
-      const views = [
-        { caption: "Perspective View", position: [dist * 0.9, dist * 0.7, dist * 0.8] },
-        { caption: "Front", position: [0, elev, -dist] },
-        { caption: "Left Side", position: [MIRROR_X * -dist, elev, 0] },
-        { caption: "Right Side", position: [MIRROR_X * dist, elev, 0] },
-        { caption: "Back", position: [0, elev, dist] },
+      const b = bounds ?? { minX: -maxDim / 2, maxX: maxDim / 2, minZ: -maxDim / 2, maxZ: maxDim / 2, maxY: h };
+      const minX = b.minX - CAPTURE_PAD, maxX = b.maxX + CAPTURE_PAD;
+      const minZ = b.minZ - CAPTURE_PAD, maxZ = b.maxZ + CAPTURE_PAD;
+      const maxY = b.maxY + CAPTURE_PAD * 0.5;
+      // Aim at the center of the whole building box (not the main building).
+      const lookTarget = new THREE.Vector3((minX + maxX) / 2, maxY / 2, (minZ + maxZ) / 2);
+      const corners = [];
+      for (const x of [minX, maxX]) for (const y of [0, maxY]) for (const z of [minZ, maxZ]) corners.push(new THREE.Vector3(x, y, z));
+      const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov ?? 50) / 2) * CAPTURE_FILL;
+      const tanH = tanV * (camera.aspect || 1);
+      const worldUp = new THREE.Vector3(0, 1, 0);
+      // Smallest camera distance along `dirArr` (target → camera) that keeps
+      // every box corner inside the frame: depth = D − r·dir must satisfy
+      // |r·right| ≤ tanH·depth and |r·up| ≤ tanV·depth.
+      const fitPosition = (dirArr) => {
+        const dir = new THREE.Vector3(dirArr[0], dirArr[1], dirArr[2]).normalize();
+        const forward = dir.clone().negate();
+        const right = new THREE.Vector3().crossVectors(forward, worldUp).normalize();
+        const up = new THREE.Vector3().crossVectors(right, forward).normalize();
+        let dist = maxDim * 0.5;
+        for (const c of corners) {
+          const r = c.clone().sub(lookTarget);
+          const along = r.dot(dir);
+          dist = Math.max(dist, along + Math.abs(r.dot(right)) / tanH, along + Math.abs(r.dot(up)) / tanV);
+        }
+        return lookTarget.clone().addScaledVector(dir, dist);
+      };
+      // Same angles as before (front = -z, back = +z, left/right mirrored).
+      const views = customViews ?? [
+        { caption: "Perspective View", dir: [0.9, 0.7, 0.8] },
+        { caption: "Front", dir: [0, 0.5, -1] },
+        { caption: "Left Side", dir: [MIRROR_X * -1, 0.5, 0] },
+        { caption: "Right Side", dir: [MIRROR_X * 1, 0.5, 0] },
+        { caption: "Back", dir: [0, 0.5, 1] },
       ];
 
       const originalPosition = camera.position.clone();
@@ -562,7 +1051,7 @@ function ViewCaptureBridge({ onCaptureReady, grid, maxDim }) {
       const captured = [];
       try {
         for (const view of views) {
-          camera.position.set(view.position[0], view.position[1], view.position[2]);
+          camera.position.copy(fitPosition(view.dir));
           camera.lookAt(lookTarget);
           camera.updateProjectionMatrix();
           gl.render(scene, camera);
@@ -578,8 +1067,9 @@ function ViewCaptureBridge({ onCaptureReady, grid, maxDim }) {
       return captured;
     };
 
-    onCaptureReady(captureViews);
-  }, [onCaptureReady, camera, gl, scene, grid, maxDim]);
+    onCaptureReady?.(captureViews);
+    if (captureRef) captureRef.current = captureViews;
+  }, [onCaptureReady, captureRef, camera, gl, scene, grid, maxDim, bounds]);
 
   return null;
 }
@@ -1029,7 +1519,44 @@ function SteelFlatBar({ start, end, width, thickness, normal, color = STEEL_COLO
 //   └── No girts/purlins visible — they live behind panels
 // ═══════════════════════════════════════════════════════════
 
-function FrameSystem({ grid, roofStyle, walls = {}, openings = {} }) {
+const NO_OPENINGS = {};
+
+// ─── STRAIGHT ROOF BARN — inner posts ──────────────────────
+// FrameSystem draws the outer posts and rafters of the wide roof. This adds the
+// two post rows at the center section's sides: posts up to the rafters, a brace
+// toward the ridge, and a base rail unless a full wall covers it.
+function StraightRoofInnerFrame({ grid, pitch, walls = {}, openings = {} }) {
+  const { l, h, halfW, bayPositions } = grid;
+  const run = Math.min(2 * SCALE, h * 0.4, halfW * 0.4); // brace: 2 ft down, 2 ft in
+  return (
+    <group>
+      {["left", "right"].map((side) => {
+        const x = side === "left" ? -halfW : halfW;
+        const spans = openingAxisSpans(openings[side], l, MAIN_TUBE / 2 + 0.12);
+        const openFoot = !walls[side] || parsePanelBand(walls[side]) != null;
+        return (
+          <group key={side}>
+            {bayPositions.map((bay, i) => {
+              const isEnd = i === 0 || i === bayPositions.length - 1;
+              const z = isEnd ? bay : adjustLegAxis(bay, spans);
+              return (
+                <group key={bay}>
+                  <SteelTube start={[x, 0, z]} end={[x, h, z]} size={MAIN_TUBE} />
+                  <SteelTube start={[x, h - run, z]} end={[x - Math.sign(x) * run, h + run * pitch, z]} size={SECONDARY_TUBE} />
+                </group>
+              );
+            })}
+            {openFoot && (
+              <SteelTube start={[x, MAIN_TUBE / 2, -l / 2]} end={[x, MAIN_TUBE / 2, l / 2]} size={MAIN_TUBE} />
+            )}
+          </group>
+        );
+      })}
+    </group>
+  );
+}
+
+function FrameSystem({ grid, roofStyle, walls = {}, openings = {}, kneeBraceFt = null }) {
   const { l, h, halfW, roofPeak, bayPositions, slopeDirX, slopeDirY } = grid;
   const preset = getPreset(roofStyle);
 
@@ -1040,6 +1567,9 @@ function FrameSystem({ grid, roofStyle, walls = {}, openings = {} }) {
   const hasBack = !!walls.back;
   const hasAnyWall = hasLeft || hasRight || hasFront || hasBack;
   const isFullyEnclosed = hasLeft && hasRight && hasFront && hasBack;
+  // Side walls that are only a panel at the top, open below.
+  const leftTopOnly = parsePanelBand(walls.left) != null;
+  const rightTopOnly = parsePanelBand(walls.right) != null;
 
   // ─── Straight members (posts, braces, secondary) ───────
   const members = useMemo(() => {
@@ -1066,13 +1596,16 @@ function FrameSystem({ grid, roofStyle, walls = {}, openings = {} }) {
         // Outer column rail flows into sloped top chord
         // Inner column rail flows into horizontal bottom chord
         const railGap = MAIN_TUBE * 1.8;
+        // With walls on, the outer rail moves in to the wall line so the
+        // cladding covers the columns.
+        const railOut = hasAnyWall ? 0 : railGap / 2;
         const webSegs = Math.max(5, Math.round(h / (MAIN_TUBE * 3)));
 
         // ── Column lattice (each side) ──
         for (const side of [-1, 1]) {
           const cx = side * halfW;
-          const outerX = cx + side * railGap / 2;
-          const innerX = cx - side * railGap / 2;
+          const outerX = cx + side * railOut;
+          const innerX = outerX - side * railGap;
           // Outer rail: ground → eave (continues as top chord)
           m.push({ s: [outerX, 0, z], e: [outerX, h, z], t: BRACE_TUBE });
           // Inner rail: ground → eave (continues as bottom chord)
@@ -1092,6 +1625,12 @@ function FrameSystem({ grid, roofStyle, walls = {}, openings = {} }) {
           m.push({ s: [innerX, 0, z], e: [outerX, 0, z], t: BRACE_TUBE });
           // Eave tie (connects outer rail to inner rail at top — bridges to chords)
           m.push({ s: [innerX, h, z], e: [outerX, h, z], t: BRACE_TUBE });
+          // Solid corner post closing the gap between the side and end walls.
+          const sideClad = side === -1 ? hasLeft : hasRight;
+          const endClad = bi === 0 ? hasFront : hasBack;
+          if (isEdgeBay && sideClad && endClad) {
+            m.push({ s: [cx, 0, z], e: [cx, h, z], t: MAIN_TUBE * 1.15 });
+          }
         }
 
         // ── Roof truss (continuous with columns) ──
@@ -1100,7 +1639,6 @@ function FrameSystem({ grid, roofStyle, walls = {}, openings = {} }) {
         // it, zigzag webbing with verticals between the chords, and a king post
         // at the ridge where the two bottom chords meet.
         if (isEdgeBay || !isFullyEnclosed) {
-          const leftOuter  = -halfW - railGap / 2;
           const rightOuter =  halfW + railGap / 2;
           const ridgeY = h + roofPeak;
           // Truss depth — vertical distance between the parallel chords.
@@ -1110,13 +1648,13 @@ function FrameSystem({ grid, roofStyle, walls = {}, openings = {} }) {
           const DIVS = 8;
 
           for (const side of [-1, 1]) {
-            const tStart = side === -1 ? leftOuter : rightOuter;
+            const tStart = side * (halfW + railOut);
             if (side === -1) {
               // Top chord (continuous with the column outer rails) and the
               // parallel bottom chord trussDepth below it — each one mitered
               // piece across the span, closed at the apex.
               m.push(miterMember(rightOuter, h, ridgeY, z, SECONDARY_TUBE));
-              m.push(miterMember(rightOuter, h - trussDepth, ridgeY - trussDepth, z, SECONDARY_TUBE));
+              m.push(miterMember(halfW + railOut, h - trussDepth, ridgeY - trussDepth, z, SECONDARY_TUBE));
             }
 
             for (let di = 0; di < DIVS; di++) {
@@ -1165,9 +1703,12 @@ function FrameSystem({ grid, roofStyle, walls = {}, openings = {} }) {
       if (preset.kneeBraces && !preset.hasLatticeColumns && (isEdgeBay || !isFullyEnclosed)) {
         const HAUNCH_DROP = 0.10; // fraction of column height below the eave
         const HAUNCH_RUN = 0.10;  // fraction of half-span up the rafter slope
-        const hy = h * (1 - HAUNCH_DROP);
-        const rx = halfW * (1 - HAUNCH_RUN);
-        const ry = h + roofPeak * HAUNCH_RUN;
+        // kneeBraceFt (Straight Roof Barn): a fixed brace, this many feet down
+        // the post and in along the rafter, instead of the fractions above.
+        const k = kneeBraceFt != null ? Math.min(kneeBraceFt * SCALE, h * 0.4, halfW * 0.4) : null;
+        const hy = k != null ? h - k : h * (1 - HAUNCH_DROP);
+        const rx = k != null ? halfW - k : halfW * (1 - HAUNCH_RUN);
+        const ry = k != null ? h + roofPeak * (k / halfW) : h + roofPeak * HAUNCH_RUN;
         m.push({ s: [-halfW, hy, z], e: [-rx, ry, z], t: SECONDARY_TUBE });
         m.push({ s: [halfW, hy, z], e: [rx, ry, z], t: SECONDARY_TUBE });
       }
@@ -1189,6 +1730,11 @@ function FrameSystem({ grid, roofStyle, walls = {}, openings = {} }) {
     const railY = BASE_RAIL_TUBE / 2;
     if (!hasLeft)  m.push({ s: [-halfW, railY, zF], e: [-halfW, railY, zB], t: BASE_RAIL_TUBE });
     if (!hasRight) m.push({ s: [halfW, railY, zF], e: [halfW, railY, zB], t: BASE_RAIL_TUBE });
+    // A top panel (RV Cover: 3') leaves the foot open, so the rail still shows.
+    // Same size as the posts, so it sits flush with them.
+    const slimY = MAIN_TUBE / 2;
+    if (leftTopOnly)  m.push({ s: [-halfW, slimY, zF], e: [-halfW, slimY, zB], t: MAIN_TUBE });
+    if (rightTopOnly) m.push({ s: [halfW, slimY, zF], e: [halfW, slimY, zB], t: MAIN_TUBE });
 
     // Ridge beam — defines the roofline on standard styles. Truss-frame
     // styles that want zigzag frames only (Commercial) drop it via
@@ -1292,7 +1838,7 @@ function FrameSystem({ grid, roofStyle, walls = {}, openings = {} }) {
       }
     }
     return m;
-  }, [l, h, halfW, roofPeak, slopeDirX, slopeDirY, preset, bayPositions, hasLeft, hasRight, hasAnyWall, isFullyEnclosed, openings]);
+  }, [l, h, halfW, roofPeak, slopeDirX, slopeDirY, preset, bayPositions, hasLeft, hasRight, hasFront, hasBack, hasAnyWall, isFullyEnclosed, leftTopOnly, rightTopOnly, openings, kneeBraceFt]);
 
   return (
     <group>
@@ -1643,7 +2189,7 @@ function parsePanelBand(wt) {
   return isNaN(ft) ? null : ft;
 }
 
-function WallPanels({ grid, walls, wallColor, twoToneColor, sidingDirection = "vertical", verticalSiding = false, wallSiding = {}, openings = {} }) {
+function WallPanels({ grid, walls, ribEnds = {}, wallColor, twoToneColor, sidingDirection = "vertical", verticalSiding = false, wallSiding = {}, openings = {} }) {
   const { w, l, h, halfW, roofPeak, bayCount, bay } = grid;
   const panelColor = wallColor || "#e0e0e0";
   const splitY = wainscotSplit(h);
@@ -1709,10 +2255,10 @@ function WallPanels({ grid, walls, wallColor, twoToneColor, sidingDirection = "v
   return (
     <group>
       {wallType("front") && (
-        <EndWallMesh w={w} h={h} roofPeak={roofPeak} z={-l / 2} type={wallType("front")} color={getColor("front")} opacity={getOpacity("front")} twoToneColor={twoToneColor} splitY={splitY} sidingDirection={wallDir("front")} ribSiding={wallType("front") === "enclosed"} holes={frontHoles} />
+        <EndWallMesh w={w} h={h} roofPeak={roofPeak} z={-l / 2} type={wallType("front")} color={getColor("front")} opacity={getOpacity("front")} twoToneColor={twoToneColor} splitY={splitY} sidingDirection={wallDir("front")} ribSiding={wallType("front") === "enclosed" || !!ribEnds.front} holes={frontHoles} />
       )}
       {wallType("back") && (
-        <EndWallMesh w={w} h={h} roofPeak={roofPeak} z={l / 2} type={wallType("back")} color={getColor("back")} opacity={getOpacity("back")} twoToneColor={twoToneColor} splitY={splitY} sidingDirection={wallDir("back")} ribSiding={wallType("back") === "enclosed"} holes={backHoles} />
+        <EndWallMesh w={w} h={h} roofPeak={roofPeak} z={l / 2} type={wallType("back")} color={getColor("back")} opacity={getOpacity("back")} twoToneColor={twoToneColor} splitY={splitY} sidingDirection={wallDir("back")} ribSiding={wallType("back") === "enclosed" || !!ribEnds.back} holes={backHoles} />
       )}
       {renderSideWall(-halfW, "left")}
       {renderSideWall(halfW, "right")}
@@ -1721,7 +2267,6 @@ function WallPanels({ grid, walls, wallColor, twoToneColor, sidingDirection = "v
 }
 
 // ─── SIDE WALL PANEL (textured) ────────────────────────────
-
 function SideWallPanel({ x, y, h, l, color, opacity, sidingDirection = "vertical", ribSiding = false, holes = [] }) {
   const posY = y != null ? y : h / 2;
   // Offset wall slightly outward from column line so it covers the structure
@@ -1738,10 +2283,9 @@ function SideWallPanel({ x, y, h, l, color, opacity, sidingDirection = "vertical
 
   const tex = useMemo(() => {
     if (ribSiding) {
-      // Keep the exact uncut rib pitch when openings are introduced.
-      const t = createWallRibTexture(color);
-      t.repeat.set(1, h / WALL_RIB_TILE);
-      return t;
+      // Keep the exact uncut rib pitch when openings are introduced; ribs run
+      // horizontally or vertically per the Side Wall Siding Panels choice.
+      return createWallSidingTexture(color, sidingDirection, l, h);
     }
     const t = createPanelTexture(color, sidingDirection, 28);
     t.repeat.set(l / PANEL_WIDTH, h / PANEL_WIDTH);
@@ -1769,9 +2313,10 @@ function SideWallPanel({ x, y, h, l, color, opacity, sidingDirection = "vertical
 
 // ─── END WALL MESH (pentagon / gable / two-tone) ───────────
 
-function EndWallMesh({ w, h, roofPeak, z, type, color, opacity, twoToneColor = null, splitY = 0, sidingDirection = "vertical", ribSiding = false, holes = [] }) {
-  // Offset end wall slightly outward so it covers the frame tubes
-  const sign = z > 0 ? 1 : -1;
+function EndWallMesh({ w, h, roofPeak, z, faceSign = null, type, color, opacity, twoToneColor = null, splitY = 0, sidingDirection = "vertical", ribSiding = false, holes = [] }) {
+  // Offset end wall slightly outward so it covers the frame tubes.
+  // faceSign: which way it faces when it is not an outer wall (storage partition).
+  const sign = faceSign ?? (z > 0 ? 1 : -1);
   const wallZ = z + sign * (MAIN_TUBE * 0.6);
 
   // Opening cutouts — only the full-pentagon and two-tone variants have
@@ -1804,9 +2349,7 @@ function EndWallMesh({ w, h, roofPeak, z, type, color, opacity, twoToneColor = n
       : h + roofPeak;
     if (ribSiding) {
       // Enclosed walls: fine uniform horizontal ridges (~5in pitch)
-      const t = createWallRibTexture(color);
-      t.repeat.set(1, spanH / WALL_RIB_TILE);
-      return t;
+      return createWallSidingTexture(color, sidingDirection, w, spanH);
     }
     const t = createPanelTexture(color, sidingDirection, 28);
     if (isTopPanel) {
@@ -1826,9 +2369,7 @@ function EndWallMesh({ w, h, roofPeak, z, type, color, opacity, twoToneColor = n
     if (!twoToneColor || type === "gable") return null;
     if (ribSiding) {
       // Enclosed walls: fine uniform horizontal ridges (~5in pitch)
-      const t = createWallRibTexture(twoToneColor);
-      t.repeat.set(1, splitY / WALL_RIB_TILE);
-      return t;
+      return createWallSidingTexture(twoToneColor, sidingDirection, w, splitY);
     }
     const t = createPanelTexture(twoToneColor, sidingDirection, 28);
     t.repeat.set(w / PANEL_WIDTH, splitY / PANEL_WIDTH);
@@ -1969,7 +2510,8 @@ function WallPickTarget({ outline, position, rotation = [0, 0, 0], target, label
   const click = (e) => {
     if (!onSelect || e.delta > 4) return;
     e.stopPropagation();
-    onSelect(target);
+    // 2nd argument: an opening was just pressed, so this click belongs to it.
+    onSelect(target, performance.now() - lastOpeningDragEnd < 350);
   };
 
   return (
@@ -2035,9 +2577,7 @@ function StorageWallPanel({ x, y, z, w, h, rotY = 0, color, ribSiding = true, si
 
   const tex = useMemo(() => {
     if (ribSiding) {
-      const t = createWallRibTexture(color);
-      t.repeat.set(1, h / WALL_RIB_TILE);
-      return t;
+      return createWallSidingTexture(color, sidingDirection, w, h);
     }
     const t = createPanelTexture(color, sidingDirection, 28);
     t.repeat.set(w / PANEL_WIDTH, h / PANEL_WIDTH);
@@ -2093,9 +2633,7 @@ function StorageSlopePanel({ x, y = 0, z, w, hA, hB, rotY = 0, color, ribSiding 
   const tex = useMemo(() => {
     if (ribSiding) {
       // Enclosed walls: fine uniform horizontal ridges (~5in pitch)
-      const t = createWallRibTexture(color);
-      t.repeat.set(1, hMax / WALL_RIB_TILE);
-      return t;
+      return createWallSidingTexture(color, sidingDirection, w, hMax);
     }
     const t = createPanelTexture(color, sidingDirection, 28);
     t.repeat.set(w / PANEL_WIDTH, hMax / PANEL_WIDTH);
@@ -2131,7 +2669,7 @@ function storageWorldSide(loc) {
 // from WallPanels (this system owns that cladding) while FrameSystem still
 // sees it as clad, so the members behind the cladding stay hidden.
 
-function StorageSystem({ grid, storage, walls = {}, wallColor, twoToneColor, sidingDirection = "vertical", verticalSiding = false, onWallSelect = null, selectedWall = null, onMoveOpening = null, onSelectOpening = null, selectedOpening = null }) {
+function StorageSystem({ grid, trimColor = TRIM_COLOR, storage, walls = {}, wallColor, twoToneColor, sidingDirection = "vertical", verticalSiding = false, onWallSelect = null, selectedWall = null, onMoveOpening = null, onSelectOpening = null, selectedOpening = null }) {
   const { w, l, h, hLow, halfW, roofPeak, monoSlope } = grid;
   const loc = storageWorldSide(storage?.location);
   const depthFt = Number(storage?.depthFt);
@@ -2283,10 +2821,11 @@ function StorageSystem({ grid, storage, walls = {}, wallColor, twoToneColor, sid
   const rightCapItems = openingsMap.right_end || [];
   const innerHoles = openingHoles(innerItems, w, h + roofPeak, false);
   const outerHoles = openingHoles(outerItems, w, h + roofPeak, false);
-  const leftCapX = halfW - 0.02;
-  const rightCapX = -(halfW - 0.02);
-  const leftCapH = roofYAt(leftCapX);
-  const rightCapH = roofYAt(rightCapX);
+  // Side walls sit just outside the posts and base rail, like the main walls.
+  const leftCapX = halfW + OUT;
+  const rightCapX = -(halfW + OUT);
+  const leftCapH = roofYAt(halfW);
+  const rightCapH = roofYAt(-halfW);
   const leftCapHoles = openingHoles(leftCapItems, capPw, leftCapH, true);
   const rightCapHoles = openingHoles(rightCapItems, capPw, rightCapH, true);
   const hasLeftCap = !abutsClad(walls.right);
@@ -2305,7 +2844,7 @@ function StorageSystem({ grid, storage, walls = {}, wallColor, twoToneColor, sid
       {monoSlope ? (
         <MonoEndWall w={w} hTall={h} hShort={hLow} z={zInner} type="enclosed" color={panelColor} twoToneColor={twoToneColor} splitY={wainscotSplit(hLow)} sidingDirection={sidingDirection} />
       ) : (
-        <EndWallMesh w={w} h={h} roofPeak={roofPeak} z={zInner} type="enclosed" color={panelColor} opacity={1} twoToneColor={twoToneColor} splitY={wainscotSplit(h)} sidingDirection={sidingDirection} ribSiding={ribSiding} holes={innerHoles} />
+        <EndWallMesh w={w} h={h} roofPeak={roofPeak} z={zInner} faceSign={-sign} type="enclosed" color={panelColor} opacity={1} twoToneColor={twoToneColor} splitY={wainscotSplit(h)} sidingDirection={sidingDirection} ribSiding={ribSiding} holes={innerHoles} />
       )}
       {openingSet("inner", innerItems, w, h, (off, y) => ({ pos: [off, y, zInner - sign * Z_OFFSET], rot: [0, sign > 0 ? Math.PI : 0, 0] }), "x", [0, 0, 1], -zInner)}
       {openingSet("outer", outerItems, w, h, (off, y) => ({ pos: [off, y, zOuter + sign * Z_OFFSET], rot: [0, sign > 0 ? 0 : Math.PI, 0] }), "x", [0, 0, 1], -zOuter)}
@@ -2331,8 +2870,15 @@ function StorageSystem({ grid, storage, walls = {}, wallColor, twoToneColor, sid
       {openingSet("left_end", leftCapItems, capPw, leftCapH, (off, y) => ({ pos: [leftCapX + Z_OFFSET, y, capZ + off], rot: [0, Math.PI / 2, 0] }), "z", [1, 0, 0], -leftCapX)}
       {openingSet("right_end", rightCapItems, capPw, rightCapH, (off, y) => ({ pos: [rightCapX - Z_OFFSET, y, capZ + off], rot: [0, -Math.PI / 2, 0] }), "z", [1, 0, 0], -rightCapX)}
       {/* Corner legs at both ends of the partition */}
-      <SteelTube start={[leftCapX, 0, zInner]} end={[leftCapX, leftCapH, zInner]} size={MAIN_TUBE} />
-      <SteelTube start={[rightCapX, 0, zInner]} end={[rightCapX, rightCapH, zInner]} size={MAIN_TUBE} />
+      <SteelTube start={[halfW, 0, zInner]} end={[halfW, leftCapH, zInner]} size={MAIN_TUBE} />
+      <SteelTube start={[-halfW, 0, zInner]} end={[-halfW, rightCapH, zInner]} size={MAIN_TUBE} />
+      {/* Corner trim where the storage has its own side walls */}
+      {[zInner, sign * l / 2].map((z) => (
+        <group key={z}>
+          {hasLeftCap && <SteelTube start={[halfW, 0, z]} end={[halfW, leftCapH, z]} size={MAIN_TUBE * 1.5} color={trimColor} />}
+          {hasRightCap && <SteelTube start={[-halfW, 0, z]} end={[-halfW, rightCapH, z]} size={MAIN_TUBE * 1.5} color={trimColor} />}
+        </group>
+      ))}
     </group>
   );
 }
@@ -2447,6 +2993,25 @@ function StorageOpenings({ wallKey, items = [], wallLen, wallH, wallColor = null
     gl.domElement.setPointerCapture?.(e.pointerId);
   }, [gl, controls, plane, axis, wallLen, wallH]);
 
+  // Arrow keys move the selected opening (same limits as dragging).
+  const keyItem = selectedOpening
+    ? allItems.find((it) => it.wall === selectedOpening.wall && it.srcIdx === selectedOpening.idx)
+    : null;
+  let keyTarget = null;
+  if (keyItem) {
+    const ow = Math.min(keyItem.wFt * SCALE, wallLen - 0.05);
+    const oh = Math.min(keyItem.hFt * SCALE, wallH - 0.02);
+    const canY = isYmovable(keyItem.type);
+    const maxSill = Math.max(0, wallH - 0.02 - oh);
+    keyTarget = {
+      wall: keyItem.wall, srcIdx: keyItem.srcIdx, axis, offset: keyItem.offset,
+      maxOff: wallLen / 2 - ow / 2 - 0.25 * SCALE,
+      canY, maxSill,
+      sill: canY ? Math.min(Math.max(0, Number(keyItem.it?.sillFt ?? 0) * SCALE), maxSill) : 0,
+    };
+  }
+  useOpeningArrowKeys(keyTarget, onMoveOpening);
+
   // Callout labels sit just in front of the door face (same extra 0.45 as the
   // center WallOpenings): derive the wall's outward direction from the door's
   // placement relative to the wall mid-plane.
@@ -2474,11 +3039,11 @@ function StorageOpenings({ wallKey, items = [], wallLen, wallH, wallColor = null
             <group position={pos} rotation={rot}
               onPointerDown={(e) => handleDragStart(e, item)}
               onDoubleClick={(e) => { e.stopPropagation(); setOpenMap((prev) => ({ ...prev, [openKey]: !prev[openKey] })); }}>
-              <Opening3D ow={ow} oh={oh} type={item.type} itemName={item.it?.name} wallColor={wallColor} open={!!openMap[openKey]} />
+              <Opening3D ow={ow} oh={oh} type={item.type} itemName={item.it?.name} wallColor={wallColor} open={!!openMap[openKey]} swing={doorSwingOf(item.it)} corners={rollupCornersOf(item.it)} />
               {/* Interior face — same assembly rotated 180° (reads as one door
                   from either side of the wall) */}
               <group rotation={[0, Math.PI, 0]}>
-                <Opening3D ow={ow} oh={oh} type={item.type} itemName={item.it?.name} wallColor={wallColor} open={!!openMap[openKey]} flip />
+                <Opening3D ow={ow} oh={oh} type={item.type} itemName={item.it?.name} wallColor={wallColor} open={!!openMap[openKey]} swing={doorSwingOf(item.it)} corners={rollupCornersOf(item.it)} flip />
               </group>
             </group>
             {isSelected && <StorageOpeningCallouts offset={item.offset} ow={ow} oh={oh} sill={sill} wallLen={wallLen} place={place} outward={outward} />}
@@ -2530,16 +3095,21 @@ function MonoSlopeBuilding({ grid, roofStyle, roofColor, wallColor, twoToneColor
   // enclosed — any other wall setup keeps the plain shed.
   const loafingSpec = preset.loafing && (walls.left === true || walls.left === "enclosed") ? preset.loafing : null;
   const storageL = loafingSpec ? Math.min(loafingSpec.storageFt * SCALE, l / 2) : 0;
-  const zPart = zF + storageL; // cross (partition) wall line
+  // storageAt "back": the room sits at the back end (+Z) and the open stall
+  // at the front; otherwise the room is at the front end (-Z).
+  const roomAtBack = loafingSpec?.storageAt === "back";
+  const zPart = roomAtBack ? zB - storageL : zF + storageL; // cross (partition) wall line
+  const zStallEnd = roomAtBack ? zF : zB;                   // open end of the stall
+  const zRoomMid = roomAtBack ? zB - storageL / 2 : zF + storageL / 2;
   // Tall-side posts across the open stall: the partition edge plus evenly
   // spaced intermediates (the back-end corner post stays on the bay grid).
   const openPostZs = useMemo(() => {
     if (!loafingSpec) return [];
     const n = Math.max(0, loafingSpec.openSidePosts ?? 1);
     const zs = [zPart];
-    for (let i = 1; i <= n; i++) zs.push(zPart + ((zB - zPart) * i) / (n + 1));
+    for (let i = 1; i <= n; i++) zs.push(zPart + ((zStallEnd - zPart) * i) / (n + 1));
     return zs;
-  }, [loafingSpec, zPart, zB]);
+  }, [loafingSpec, zPart, zStallEnd]);
 
   // Roof-plane outward normal (up-facing): the slope runs (-X, high) → (+X, low)
   const nX = slopeDirY, nY = slopeDirX;
@@ -2555,7 +3125,9 @@ function MonoSlopeBuilding({ grid, roofStyle, roofColor, wallColor, twoToneColor
       // partition line up to, not including, the back-end corner) are
       // replaced by the wider-spaced openPostZs posts below. Rafters stay on
       // every bay, carried there by the tall eave strut.
-      const skipTall = !!loafingSpec && z > zPart - 1e-3 && z < zB - 1e-3;
+      const skipTall = !!loafingSpec && (roomAtBack
+        ? z > zF + 1e-3 && z < zPart + 1e-3
+        : z > zPart - 1e-3 && z < zB - 1e-3);
       // Posts — tall ("Back") at -X, short ("Front") at +X. Always visible.
       if (!skipTall) m.push({ s: [-halfW, 0, z], e: [-halfW, h, z], t: MAIN_TUBE });
       m.push({ s: [halfW, 0, z], e: [halfW, hLow, z], t: MAIN_TUBE });
@@ -2639,7 +3211,7 @@ function MonoSlopeBuilding({ grid, roofStyle, roofColor, wallColor, twoToneColor
       }
     }
     return m;
-  }, [w, h, hLow, halfW, drop, bayPositions, preset, strapsVisible, nX, nY, hasLeft, hasRight, zF, zB, PURLIN_SIT, roofExt, loafingSpec, zPart, openPostZs]);
+  }, [w, h, hLow, halfW, drop, bayPositions, preset, strapsVisible, nX, nY, hasLeft, hasRight, zF, zB, PURLIN_SIT, roofExt, loafingSpec, zPart, openPostZs, roomAtBack]);
 
   // ─── WALL STATE ─────────────────────────────────────
   const wallType = (wall) => {
@@ -2805,7 +3377,7 @@ function MonoSlopeBuilding({ grid, roofStyle, roofColor, wallColor, twoToneColor
       {/* Walls — side rectangles + trapezoid ends. Loafing Shed: the tall
           side is clad only across the storage room (open over the stall). */}
       {loafingSpec ? (
-        <group position={[0, 0, zF + storageL / 2]}>
+        <group position={[0, 0, zRoomMid]}>
           {renderMonoSide(-halfW, "left", h, storageL)}
         </group>
       ) : (
@@ -2838,8 +3410,8 @@ function MonoSlopeBuilding({ grid, roofStyle, roofColor, wallColor, twoToneColor
           open stall (the reference's unpainted interior). Faces inward only;
           sits between the posts and the siding. */}
       {loafingSpec && hasRight && (
-        <mesh position={[halfW + MAIN_TUBE * 0.5 + 0.003, hLow / 2, (zPart + zB) / 2]} rotation={[0, -Math.PI / 2, 0]}>
-          <planeGeometry args={[zB - zPart, hLow]} />
+        <mesh position={[halfW + MAIN_TUBE * 0.5 + 0.003, hLow / 2, (zPart + zStallEnd) / 2]} rotation={[0, -Math.PI / 2, 0]}>
+          <planeGeometry args={[Math.abs(zStallEnd - zPart), hLow]} />
           <meshStandardMaterial color="#d6d6d6" roughness={0.8} metalness={0.05} />
         </mesh>
       )}
@@ -2887,9 +3459,7 @@ function MonoEndWall({ w, hTall, hShort, z, type, color, twoToneColor = null, sp
   // level across the slope and lined up with the side walls.
   const upperTex = useMemo(() => {
     if (ribSiding) {
-      const t = createWallRibTexture(color);
-      t.repeat.set(1, hTall / WALL_RIB_TILE);
-      return t;
+      return createWallSidingTexture(color, sidingDirection, w, hTall);
     }
     const t = createPanelTexture(color, sidingDirection, 28);
     t.repeat.set(w / PANEL_WIDTH, hTall / PANEL_WIDTH);
@@ -2898,9 +3468,7 @@ function MonoEndWall({ w, hTall, hShort, z, type, color, twoToneColor = null, sp
   const lowerTex = useMemo(() => {
     if (!twoToneColor || isTopPanel || isGable) return null;
     if (ribSiding) {
-      const t = createWallRibTexture(twoToneColor);
-      t.repeat.set(1, hTall / WALL_RIB_TILE);
-      return t;
+      return createWallSidingTexture(twoToneColor, sidingDirection, w, hTall);
     }
     const t = createPanelTexture(twoToneColor, sidingDirection, 28);
     t.repeat.set(w / PANEL_WIDTH, hTall / PANEL_WIDTH);
@@ -2994,8 +3562,8 @@ function MonoEndWall({ w, hTall, hShort, z, type, color, twoToneColor = null, sp
 const MAIN_TUBE_SKIN = MAIN_TUBE * 0.6 + 0.005;
 
 // Opening types that may sit above the floor (vertical drag / sillFt).
-// Walk-in doors and rollup doors must meet the floor, so their sill is 0.
-const Y_MOVABLE_TYPES = new Set(["window", "vent", "frameout"]);
+// Doors, rollup doors and frameouts must meet the floor, so their sill is 0.
+const Y_MOVABLE_TYPES = new Set(["window", "vent"]);
 const isYmovable = (type) => Y_MOVABLE_TYPES.has(type);
 
 // ─── STRUCTURAL LEG ADJUSTMENT ─────────────────────────────
@@ -3029,6 +3597,35 @@ function adjustLegAxis(v, spans) {
 // and the original texture repeat prevents stretched/denser siding when an
 // opening is added. Rectangles only need width/bottomY/eaveY; pentagons also
 // provide peakY and the uncut mesh's V coordinate at the eave (eaveV).
+// Hole outline for one opening. A 45° roll-up (chamfer > 0) keeps its two top
+// corners as wall: the outline runs up the sides to (top − chamfer), then 45°
+// in to the top. `topGap` = how much of the opening's top was clipped off by
+// a two-tone split, so the diagonals stay in the right place; the outline is
+// then clipped to this piece's y0..y1.
+function chamferedHolePoints(x0, x1, y0, y1, chamfer, topGap) {
+  const c = Math.min(chamfer, (x1 - x0) / 2);
+  if (!(c > 0)) return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+  const top = y1 + topGap;
+  const full = [[x0, y0], [x1, y0], [x1, top - c], [x1 - c, top], [x0 + c, top], [x0, top - c]];
+  const clipY = (poly, yLim, keepBelow) => {
+    const out = [];
+    for (let i = 0; i < poly.length; i += 1) {
+      const a = poly[i], b = poly[(i + 1) % poly.length];
+      const aIn = keepBelow ? a[1] <= yLim : a[1] >= yLim;
+      const bIn = keepBelow ? b[1] <= yLim : b[1] >= yLim;
+      if (aIn) out.push(a);
+      if (aIn !== bIn) {
+        const t = (yLim - a[1]) / (b[1] - a[1]);
+        out.push([a[0] + (b[0] - a[0]) * t, yLim]);
+      }
+    }
+    return out;
+  };
+  const pts = clipY(clipY(full, y1, true), y0, false);
+  // Drop repeated points (a clip line through a vertex) so triangulation stays clean.
+  return pts.filter((p, i) => { const q = pts[(i + pts.length - 1) % pts.length]; return Math.abs(p[0] - q[0]) > 1e-6 || Math.abs(p[1] - q[1]) > 1e-6; });
+}
+
 function makeHoledWallShape(outline, holes = [], uvProfile = null) {
   const shape = new THREE.Shape();
   outline.forEach(([x, y], i) => (i ? shape.lineTo(x, y) : shape.moveTo(x, y)));
@@ -3039,11 +3636,10 @@ function makeHoledWallShape(outline, holes = [], uvProfile = null) {
     const y0 = hole.y0;
     const y1 = hole.y1;
     if (!(x1 > x0) || !(y1 > y0)) continue;
+    const pts = chamferedHolePoints(x0, x1, y0, y1, hole.chamfer || 0, hole.topGap || 0);
+    if (pts.length < 3) continue;
     const p = new THREE.Path();
-    p.moveTo(x0, y0);
-    p.lineTo(x1, y0);
-    p.lineTo(x1, y1);
-    p.lineTo(x0, y1);
+    pts.forEach(([px, py], i) => (i ? p.lineTo(px, py) : p.moveTo(px, py)));
     p.closePath();
     shape.holes.push(p);
   }
@@ -3084,14 +3680,16 @@ function openingHoles(items, wallLenScene, yMax, mirrorX = false) {
     const sill = isYmovable(p.type)
       ? Math.min(Math.max(0, Number(it.sillFt ?? 0) * SCALE), Math.max(0, yMax - 0.02 - h))
       : 0;
-    return { cx: mirrorX ? -off : off, w, y0: sill, y1: sill + h };
+    // 45° roll-ups keep their top corners as wall (same size as RollupDoor's corners).
+    const chamfer = /45/.test(String(rollupCornersOf(it) ?? "")) ? Math.min(w * 0.1, h * 0.2) : 0;
+    return { cx: mirrorX ? -off : off, w, y0: sill, y1: sill + h, chamfer };
   });
 }
 
 // Clip hole rects to a wall piece's vertical range (two-tone splits).
 function clipHoles(holes, yMin, yMax) {
   return (holes || [])
-    .map((o) => ({ ...o, y0: Math.max(o.y0, yMin), y1: Math.min(o.y1, yMax) }))
+    .map((o) => ({ ...o, y0: Math.max(o.y0, yMin), y1: Math.min(o.y1, yMax), topGap: (o.topGap || 0) + Math.max(0, o.y1 - yMax) }))
     .filter((o) => o.y1 > o.y0 && o.w > 0);
 }
 
@@ -3102,26 +3700,47 @@ const STEEL_DOOR_NAME = /\bsteel(?:\s+security)?\s+door\b/i;
 const MOBILE_HOME_DOOR_NAME = /\bmobile\s+home\s+door\b/i;
 const SINGLE_PANE_WHITE_GRID_WINDOW_NAME = /\bsingle\s+pane\b.*\bwhite\b.*\bgrid\b/i;
 
-function Opening3D({ ow, oh, type, itemName = "", wallColor = null, open = false, flip = false }) {
+// One color for every roll-up door (main walls, Center Storage and lean-tos).
+const RollupDoorColorContext = createContext(null);
+
+// Door Swing in 3D. Each door model has a built-in hinge side (as seen from
+// outside, in the mirrored building) and swing direction. A different
+// selected swing mirrors the model: on X to move the hinge to the other
+// edge, on Z (both faces) to open inward instead of outward or back.
+const DOOR_NATIVE_SWING = {
+  steel: { hingeRight: false, inswing: true },    // SteelDoor (Steel / Mobile Home)
+  prehung: { hingeRight: false, inswing: true },  // PrehungExteriorDoor / PrehungLightDoor
+  walkIn: { hingeRight: true, inswing: false },   // WalkInDoor
+};
+function withDoorSwing(el, model, swing) {
+  if (!swing) return el;
+  const native = DOOR_NATIVE_SWING[model];
+  const sx = /right/i.test(swing) !== native.hingeRight ? -1 : 1;
+  const sz = /inswing/i.test(swing) !== native.inswing ? -1 : 1;
+  return sx === 1 && sz === 1 ? el : <group scale={[sx, 1, sz]}>{el}</group>;
+}
+
+function Opening3D({ ow, oh, type, itemName = "", wallColor = null, open = false, flip = false, swing = null, corners = null }) {
+  const rollupDoorColor = useContext(RollupDoorColorContext);
   // Product-specific reference designs; every other walk-in variant keeps the
   // existing renderer. Item names are forwarded for both faces on every wall.
   if (type === "door" && (STEEL_DOOR_NAME.test(itemName) || MOBILE_HOME_DOOR_NAME.test(itemName))) {
-    return <SteelDoor ow={ow} oh={oh} open={open} flip={flip} />;
+    return withDoorSwing(<SteelDoor ow={ow} oh={oh} open={open} flip={flip} />, "steel", swing);
   }
   if (type === "door" && PREHUNG_LIGHT_DOOR_NAME.test(itemName)) {
-    return <PrehungLightDoor ow={ow} oh={oh} open={open} flip={flip} />;
+    return withDoorSwing(<PrehungLightDoor ow={ow} oh={oh} open={open} flip={flip} />, "prehung", swing);
   }
   if (type === "door" && PREHUNG_EXTERIOR_DOOR_NAME.test(itemName)) {
-    return <PrehungExteriorDoor ow={ow} oh={oh} open={open} flip={flip} />;
+    return withDoorSwing(<PrehungExteriorDoor ow={ow} oh={oh} open={open} flip={flip} />, "prehung", swing);
   }
   switch (type) {
     case "window":       return SINGLE_PANE_WHITE_GRID_WINDOW_NAME.test(itemName)
       ? <SinglePaneGridWindow ow={ow} oh={oh} />
       : <Window ow={ow} oh={oh} />;
-    case "rollup_door":  return <RollupDoor ow={ow} oh={oh} wallColor={wallColor} open={open} />;
+    case "rollup_door":  return <RollupDoor ow={ow} oh={oh} wallColor={wallColor} doorColor={rollupDoorColor} open={open} corners45={/45/.test(String(corners ?? ""))} />;
     case "frameout":     return <Frameout ow={ow} oh={oh} wallColor={wallColor} />;
     case "vent":         return <Vent ow={ow} oh={oh} />;
-    default:             return <WalkInDoor ow={ow} oh={oh} wallColor={wallColor} open={open} flip={flip} />;
+    default:             return withDoorSwing(<WalkInDoor ow={ow} oh={oh} wallColor={wallColor} open={open} flip={flip} />, "walkIn", swing);
   }
 }
 
@@ -3149,6 +3768,55 @@ function entrySill(item, oh, grid) {
 // Timestamp of the last opening drag end — Canvas onPointerMissed uses it to
 // avoid clearing the selection when a drag ends over empty space.
 let lastOpeningDragEnd = 0;
+
+// ─── KEYBOARD CONTROL (selected opening) ───────────────────
+const ARROW_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]);
+const KEY_STEP_FT = 0.25; // 3 inches
+const KEY_STEP_LARGE_FT = 1; // with Shift
+
+// Leave the key alone while typing, with Ctrl/Alt/Cmd, or under an open dialog.
+function ignoreShortcut(e) {
+  if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return true;
+  if (e.target?.isContentEditable || e.target?.closest?.("input, textarea, select")) return true;
+  return !!document.querySelector(".modal.show, .offcanvas.show");
+}
+
+// `target` describes the selected opening in scene units (null = none here):
+// { wall, srcIdx, axis, offset, maxOff, canY, sill, maxSill }.
+function useOpeningArrowKeys(target, onMove) {
+  const { camera } = useThree();
+  const latest = useRef({ target: null, onMove: null });
+  useEffect(() => { latest.current = { target, onMove }; });
+  const active = !!target && !!onMove;
+
+  useEffect(() => {
+    if (!active) return undefined;
+    const onKey = (e) => {
+      if (!ARROW_KEYS.has(e.key) || ignoreShortcut(e)) return;
+      const { target: t, onMove: move } = latest.current;
+      if (!t || !move) return;
+      e.preventDefault();
+      const step = e.shiftKey ? KEY_STEP_LARGE_FT : KEY_STEP_FT;
+      let posFt = t.offset / SCALE;
+      let sillFt = t.sill / SCALE;
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        // Follow the screen: compare the wall axis with the camera's right side.
+        const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
+        const along = t.axis === "z" ? right.z : right.x * MIRROR_X;
+        const dir = (e.key === "ArrowRight" ? 1 : -1) * (along >= 0 ? 1 : -1);
+        const maxFt = Math.max(0, t.maxOff) / SCALE;
+        posFt = Math.max(-maxFt, Math.min(maxFt, posFt + dir * step));
+      } else {
+        if (!t.canY) return; // doors, roll-ups and frameouts stay on the floor
+        const dir = e.key === "ArrowUp" ? 1 : -1;
+        sillFt = Math.max(0, Math.min(t.maxSill / SCALE, sillFt + dir * step));
+      }
+      move(t.wall, t.srcIdx, posFt, sillFt);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [active, camera]);
+}
 
 function WallOpenings({ grid, openings, wallColor = null, onMoveOpening, onSelectOpening, selectedOpening }) {
   const { w, l, h, halfW } = grid;
@@ -3273,6 +3941,24 @@ function WallOpenings({ grid, openings, wallColor = null, onMoveOpening, onSelec
     gl.domElement.setPointerCapture?.(e.pointerId);
   }, [gl, controls, l, halfW, grid]);
 
+  // Arrow keys move the selected opening (same limits as dragging).
+  const keyItem = selectedOpening
+    ? allItems.find((it) => it.wall === selectedOpening.wall && it.srcIdx === selectedOpening.idx)
+    : null;
+  let keyTarget = null;
+  if (keyItem) {
+    const wallH = grid.monoSlope ? (keyItem.wall === "left" ? grid.h : grid.hLow) : grid.h;
+    const ow = Math.min(keyItem.wFt * SCALE, keyItem.wallLen - 0.05);
+    const oh = Math.min(keyItem.hFt * SCALE, wallH - 0.02);
+    keyTarget = {
+      wall: keyItem.wall, srcIdx: keyItem.srcIdx, axis: keyItem.isEnd ? "x" : "z", offset: keyItem.offset,
+      maxOff: keyItem.wallLen / 2 - ow / 2 - 0.25 * SCALE,
+      canY: isYmovable(keyItem.type), maxSill: Math.max(0, wallH - 0.02 - oh),
+      sill: entrySill(keyItem, oh, grid),
+    };
+  }
+  useOpeningArrowKeys(keyTarget, onMoveOpening);
+
   return (
     <group>
       {allItems.map((item, i) => {
@@ -3313,10 +3999,10 @@ function WallOpenings({ grid, openings, wallColor = null, onMoveOpening, onSelec
           <group key={`opening-${i}`}>
             <group position={pos} rotation={rot} onPointerDown={(e) => handleDragStart(e, item)}
               onDoubleClick={(e) => { e.stopPropagation(); setOpenMap((prev) => ({ ...prev, [openKey]: !prev[openKey] })); }}>
-              <Opening3D ow={ow} oh={oh} type={item.type} itemName={item.it?.name} wallColor={wallColor} open={!!openMap[openKey]} />
+              <Opening3D ow={ow} oh={oh} type={item.type} itemName={item.it?.name} wallColor={wallColor} open={!!openMap[openKey]} swing={doorSwingOf(item.it)} corners={rollupCornersOf(item.it)} />
               {/* Interior face — same assembly rotated 180° */}
               <group rotation={[0, Math.PI, 0]}>
-                <Opening3D ow={ow} oh={oh} type={item.type} itemName={item.it?.name} wallColor={wallColor} open={!!openMap[openKey]} flip />
+                <Opening3D ow={ow} oh={oh} type={item.type} itemName={item.it?.name} wallColor={wallColor} open={!!openMap[openKey]} swing={doorSwingOf(item.it)} corners={rollupCornersOf(item.it)} flip />
               </group>
             </group>
             {isSelected && <OpeningCallouts item={item} ow={ow} oh={oh} sill={sill} grid={grid} />}
@@ -3431,7 +4117,7 @@ function StorageOpeningCallouts({ offset, ow, oh, sill = 0, wallLen, place, outw
 // Renders a single lean-to attached to one side of the main building.
 // leanto: { side_key, width_ft, height_ft, render_key }
 
-function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, siblingLeantos, trimColor = TRIM_COLOR, roofOverhang = 0, roofDir = "vertical", onWallSelect = null, selectedWall = null }) {
+function LeanToSystem({ grid, straightEaveFt = null, leanto, hostWall = null, roofColor, wallColor, siblingLeantos, trimColor = TRIM_COLOR, roofOverhang = 0, roofDir = "vertical", sidingDirection = "horizontal", onWallSelect = null, selectedWall = null }) {
   const { l, h, halfW, w, bayPositions } = grid;
   const side = leanto.side_key;
   const ltWidthFt = leanto.width_ft || 10;
@@ -3439,7 +4125,12 @@ function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, sib
     () => leanto.openings || { outer: [], left_end: [], right_end: [] },
     [leanto.openings]
   );
-  const ltHeightFt = leanto.height_ft || (leanto.drop_ft ? ((h / SCALE) - leanto.drop_ft) : 6);
+  // Under a straight roof only the walls and openings are drawn here; the frame
+  // and roof come from the wide roof. Walls then reach that roof, and the outer
+  // wall sits just outside the posts.
+  const straight = straightEaveFt != null;
+  const outerOff = straight ? END_WALL_OFF : 0;
+  const ltHeightFt = straightEaveFt ?? (leanto.height_ft || (leanto.drop_ft ? ((h / SCALE) - leanto.drop_ft) : 6));
 
   // Storage lean-tos are always enclosed, including configurations created
   // before this preset was enforced in the UI.
@@ -3462,9 +4153,12 @@ function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, sib
   const ltH = ltHeightFt * SCALE;      // lean-to outer leg height (scene units)
   const isSide = side === "left" || side === "right";
 
-  // Lean-to length along the building wall (may be shorter than full wall)
+  // Lean-to length along the building wall. Side lean-tos may be shorter than
+  // the wall (length_ft). Front/back (end) lean-tos always span the full end
+  // wall — their length_ft is the priced frame length, which can be the
+  // nearest matrix size below the building width.
   const maxLen = isSide ? l : w;       // full wall length in scene units
-  const ltLenFt = leanto.length_ft;
+  const ltLenFt = isSide ? leanto.length_ft : null;
   const ltLen = ltLenFt ? Math.min(ltLenFt * SCALE, maxLen) : maxLen;
 
   // "Enclosed Lean with Storage" — interior partition at storageDepth from
@@ -3477,7 +4171,7 @@ function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, sib
 
   // Tuck under main eave for visual hierarchy. A lean-to may pass its own
   // attachDropFt (ft below the center eave) to override the default drop.
-  const attachH = h - (leanto.attachDropFt != null ? leanto.attachDropFt * SCALE : LEANTO_DROP);
+  const attachH = straight ? h : h - (leanto.attachDropFt != null ? leanto.attachDropFt * SCALE : LEANTO_DROP);
   const sign = (side === "right" || side === "back") ? 1 : -1;
   const SEAM_OFFSET = 0.01;          // prevent z-fighting at attachment seam
 
@@ -3492,8 +4186,9 @@ function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, sib
   const drop = attachH - ltH;
   // Overhang: lean-to outward overhang follows the base roof overhang (convert ft → scene units)
   const ovH = roofOverhang > 0 ? roofOverhang * SCALE : LEANTO_OVERHANG;
-  // Side overhang (along the lean-to length) — just a minimal drip edge
-  const sideOv = 0.08;
+  // Side drip past the lean-to ends — must clear the end walls, which sit
+  // END_WALL_OFF outside the frame line (flush with the main end walls).
+  const sideOv = Math.max(0.08, END_WALL_OFF + 0.03);
   // Overhang height drop (continues same slope past column)
   const slopeRatio = drop / ltW;   // rise/run
   const ovDrop = ovH * slopeRatio; // how much lower the overhang edge is
@@ -3536,23 +4231,21 @@ function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, sib
     return base.map((v) => adjustLegAxis(v, spans));
   }, [isSide, bayPositions, ltLen, halfLtLen, l, ltOpenings]);
 
-  // Wall texture for enclosed lean-to — horizontal corrugation matching the roof
+  // Wall texture for enclosed lean-to — same siding direction as the center
+  // section (horizontal ribs, or the vertical groove texture).
   const outerWallH = outerBandFt != null ? Math.min(outerBandFt * SCALE, ltH) : ltH;
   const wallTex = useMemo(() => {
     if (!hasOuter) return null;
-    const tex = createWallRibTexture(wallColor);
-    tex.repeat.set(1, outerWallH / WALL_RIB_TILE);
-    return tex;
-  }, [hasOuter, wallColor, outerWallH]);
+    return createWallSidingTexture(wallColor, sidingDirection, ltLen, outerWallH);
+  }, [hasOuter, wallColor, sidingDirection, ltLen, outerWallH]);
 
-  // End wall texture (end walls + the storage partition — same cladding)
+  // End wall texture (end walls + the storage partition — same cladding).
+  // LeanToEndWall maps u across the lean-to run (ltW).
   const endWallTex = useMemo(() => {
     if (!hasLeftEnd && !hasRightEnd && !hasStorage) return null;
-    const tex = createWallRibTexture(wallColor);
     const avgH = (attachH + ltH) / 2;
-    tex.repeat.set(1, avgH / WALL_RIB_TILE);
-    return tex;
-  }, [hasLeftEnd, hasRightEnd, hasStorage, wallColor, attachH, ltH]);
+    return createWallSidingTexture(wallColor, sidingDirection, ltW, avgH);
+  }, [hasLeftEnd, hasRightEnd, hasStorage, wallColor, sidingDirection, ltW, attachH, ltH]);
 
   // End-wall opening cutouts — sized to match LeanToOpenings so a framed
   // opening (door / window / frameout) renders as a real hole through the wall.
@@ -3566,24 +4259,29 @@ function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, sib
     [ltOpenings.right_end, ltW, endWallH]
   );
 
-  // Gable fascia (party wall) texture — keep the GPU texture stable when the
-  // lean-to pitch changes. Pitch updates only alter the repeat below; creating
-  // and swapping CanvasTextures on every attachment-height change could leave
-  // the narrow fascia rendering black.
+  // Fascia band (lean-to roof → main eave) on every lean-to: the same
+  // horizontal ribbed siding as enclosed walls, rib phase anchored at the eave
+  // (v = 1) so ribs line up with the gable / wall above. The texture object
+  // stays stable; pitch changes only update repeat/offset.
   const fasciaH = h - attachH;
-  const fasciaTex = useMemo(() => {
-    const tex = createPanelTexture(wallColor || "#e0e0e0", "vertical", 28);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    return tex;
-  }, [wallColor]);
-
+  // Recreated only when the color or siding direction changes; size changes
+  // just update repeat/offset (see note above).
+  const ribFasciaTex = useMemo(
+    () => createWallSidingTexture(wallColor || "#e0e0e0", sidingDirection, 1, 1),
+    [wallColor, sidingDirection]
+  );
   useEffect(() => {
-    const along = Math.max(1, Math.round(attachLen / 1.5));
-    const up = Math.max(1, Math.round((fasciaH / SCALE) / 1.5));
-    fasciaTex.repeat.set(along, up);
-  }, [fasciaTex, attachLen, fasciaH]);
-
-  useEffect(() => () => { fasciaTex.dispose(); }, [fasciaTex]);
+    if (sidingDirection === "vertical") {
+      // Vertical: rib count across the band's length (texture is turned 90°).
+      ribFasciaTex.repeat.set(1, Math.max(ltLen, 0.01) / WALL_RIB_TILE);
+      ribFasciaTex.offset.set(0, 0);
+      return;
+    }
+    const r = Math.max(fasciaH, 0.01) / WALL_RIB_TILE;
+    ribFasciaTex.repeat.set(1, r);
+    ribFasciaTex.offset.set(0, Math.ceil(r) - r);
+  }, [ribFasciaTex, fasciaH, sidingDirection, ltLen]);
+  useEffect(() => () => { ribFasciaTex.dispose(); }, [ribFasciaTex]);
 
   // Roof skin — same R-panel rib geometry as the main building roof
   // (3d/roof/ribPanelGeometry.js): major rib every 12", ribs run down the
@@ -3626,43 +4324,94 @@ function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, sib
 
   return (
     <group>
+      {!straight && (<>
+      {/* Wall flashing — L-trim covering the roof-to-wall joint */}
+      <LeanToWallFlashing
+        isSide={isSide} sign={sign} halfW={halfW} l={l}
+        attachH={attachH} ltW={ltW} drop={drop}
+        length={ltLen + 2 * sideOv} color={roofColor}
+        wallFace={END_WALL_OFF}
+      />
+
       {/* Lean-to roof — same rib-panel skin as the main roof */}
       <mesh geometry={roofGeo} castShadow receiveShadow>
         <meshStandardMaterial color={roofColor} roughness={0.42} metalness={0.35} flatShading side={THREE.DoubleSide} polygonOffset polygonOffsetFactor={0} polygonOffsetUnits={-1} />
       </mesh>
 
-      {/* Gable fascia — party wall uses main building's wall color */}
-      {isSide ? (
-        <mesh position={[sign * (halfW + 0.015), (h + attachH) / 2, 0]} rotation={[0, sign > 0 ? Math.PI / 2 : -Math.PI / 2, 0]} castShadow>
-          <planeGeometry args={[ltLen, h - attachH]} />
-          <meshStandardMaterial key={fasciaTex.uuid} map={fasciaTex} normalMap={fasciaTex.userData.normalMap} {...WALL_MAT} side={2} />
-        </mesh>
-      ) : (
-        <mesh position={[0, (h + attachH) / 2, sign * (l / 2 + 0.015)]} rotation={[0, sign > 0 ? 0 : Math.PI, 0]} castShadow>
-          <planeGeometry args={[ltLen, h - attachH]} />
-          <meshStandardMaterial key={fasciaTex.uuid} map={fasciaTex} normalMap={fasciaTex.userData.normalMap} {...WALL_MAT} side={2} />
-        </mesh>
-      )}
+      {/* Fascia band (lean-to roof → main eave) — ribbed siding just behind the
+          wall plane (FASCIA_OFF): flush with an open wall, hidden by an
+          enclosed one. Trim-colored sleeves wrap the posts at both ends of the
+          band (lean-to roof → eave), so the posts read as the corner trim. */}
+      <group>
+        {isSide ? (
+          <mesh position={[sign * (halfW + FASCIA_OFF), (h + attachH) / 2, 0]} rotation={[0, sign > 0 ? Math.PI / 2 : -Math.PI / 2, 0]} castShadow>
+            <planeGeometry args={[ltLen, h - attachH]} />
+            <meshStandardMaterial key={ribFasciaTex.uuid} map={ribFasciaTex} normalMap={ribFasciaTex.userData.normalMap} {...WALL_MAT} side={2} />
+          </mesh>
+        ) : (
+          <mesh position={[0, (h + attachH) / 2, sign * (l / 2 + FASCIA_OFF)]} rotation={[0, sign > 0 ? 0 : Math.PI, 0]} castShadow>
+            <planeGeometry args={[ltLen, h - attachH]} />
+            <meshStandardMaterial key={ribFasciaTex.uuid} map={ribFasciaTex} normalMap={ribFasciaTex.userData.normalMap} {...WALL_MAT} side={2} />
+          </mesh>
+        )}
+        {(() => {
+          const inner = MAIN_TUBE / 2 + CORNER_POST_PAD;   // from the wall line back past the post
+          const outer = END_WALL_OFF + CORNER_POST_PAD;    // from the wall line out past the wall face
+          const depth = inner + outer;
+          const mid = (outer - inner) / 2;                 // sleeve center, outward from the wall line
+          const across = MAIN_TUBE + 2 * CORNER_POST_PAD;
+          const y = (h + attachH) / 2;
+          return [-1, 1].map((e) => {
+            const position = isSide
+              ? [sign * (halfW + mid), y, e * halfLtLen]
+              : [e * halfW, y, sign * (l / 2 + mid)];
+            const size = isSide ? [depth, h - attachH, across] : [across, h - attachH, depth];
+            return (
+              <mesh key={`ct${e}`} position={position} castShadow receiveShadow>
+                <boxGeometry args={size} />
+                <meshStandardMaterial color={trimColor} roughness={0.4} metalness={0.3} />
+              </mesh>
+            );
+          });
+        })()}
+      </group>
 
-      {/* Outer posts */}
-      {postPositions.map((p, i) => {
-        let start, end;
-        if (isSide) {
-          const outerX = sign * (halfW + ltW);
-          start = [outerX, 0, p];
-          end = [outerX, ltH, p];
-        } else {
-          const outerZ = sign * (l / 2 + ltW);
-          start = [p, 0, outerZ];
-          end = [p, ltH, outerZ];
-        }
-        return <SteelTube key={`ltp${i}`} start={start} end={end} size={LEANTO_TUBE} />;
-      })}
+      {/* Outer posts — tucked just inside enclosed lean-to walls (outer wall
+          and end walls) so no post shows through the cladding; open walls
+          keep the posts on the edge. */}
+      {(() => {
+        const inset = LEANTO_TUBE * 0.6;
+        const outerRun = ltW - (hasOuter ? inset : 0);
+        const along = (p) => {
+          if (hasLeftEnd && Math.abs(p + halfLtLen) < 1e-3) return p + inset;
+          if (hasRightEnd && Math.abs(p - halfLtLen) < 1e-3) return p - inset;
+          return p;
+        };
+        return postPositions.map((p0, i) => {
+          const p = along(p0);
+          let start, end;
+          if (isSide) {
+            const outerX = sign * (halfW + outerRun);
+            start = [outerX, 0, p];
+            end = [outerX, ltH, p];
+          } else {
+            const outerZ = sign * (l / 2 + outerRun);
+            start = [p, 0, outerZ];
+            end = [p, ltH, outerZ];
+          }
+          return <SteelTube key={`ltp${i}`} start={start} end={end} size={LEANTO_TUBE} />;
+        });
+      })()}
 
       {/* Rafters — diagonal from main eave to outer post tops, tucked just
           below the flat purlin straps (perpendicular to the roof plane) */}
-      {postPositions.map((p, i) => {
+      {postPositions.map((p0, i) => {
         const off = RAFTER_SIT;
+        // Same end inset as the posts when that end wall is enclosed.
+        const inset = LEANTO_TUBE * 0.6;
+        const p = hasLeftEnd && Math.abs(p0 + halfLtLen) < 1e-3 ? p0 + inset
+          : hasRightEnd && Math.abs(p0 - halfLtLen) < 1e-3 ? p0 - inset
+          : p0;
         if (isSide) {
           const start = [sign * halfW - sign * nRun * off, attachH - nUp * off, p];
           const end = [sign * (halfW + ltW) - sign * nRun * off, ltH - nUp * off, p];
@@ -3720,16 +4469,18 @@ function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, sib
         />
       )}
 
+      </>)}
+
       {/* Outer wall panel (if enclosed) */}
       {hasOuter && wallTex && (
         isSide ? (
-          <mesh position={[sign * (halfW + ltW), ltH - outerWallH / 2, 0]} rotation={[0, Math.PI / 2, 0]} castShadow>
-            <planeGeometry args={[ltLen, outerWallH]} />
+          <mesh position={[sign * (halfW + ltW + outerOff), ltH - outerWallH / 2, 0]} rotation={[0, Math.PI / 2, 0]} castShadow>
+            <planeGeometry args={[ltLen + 2 * END_WALL_OFF, outerWallH]} />
             <meshStandardMaterial map={wallTex} normalMap={wallTex.userData.normalMap} {...WALL_MAT} side={2} />
           </mesh>
         ) : (
           <mesh position={[adjXCenter, ltH - outerWallH / 2, sign * (l / 2 + ltW)]} castShadow>
-            <planeGeometry args={[adjW, outerWallH]} />
+            <planeGeometry args={[adjW + 2 * END_WALL_OFF, outerWallH]} />
             <meshStandardMaterial map={wallTex} normalMap={wallTex.userData.normalMap} {...WALL_MAT} side={2} />
           </mesh>
         )
@@ -3762,14 +4513,14 @@ function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, sib
             {hasLeftEnd && (
               <LeanToEndWall
                 innerX={sign * halfW} outerX={sign * (halfW + ltW)}
-                innerH={attachH} outerH={ltH} z={-halfLtLen}
+                innerH={attachH} outerH={ltH} z={-halfLtLen - END_WALL_OFF}
                 tex={endWallTex} flip={false} holes={leftEndHoles} type={leftEndType}
               />
             )}
             {hasRightEnd && (
               <LeanToEndWall
                 innerX={sign * halfW} outerX={sign * (halfW + ltW)}
-                innerH={attachH} outerH={ltH} z={halfLtLen}
+                innerH={attachH} outerH={ltH} z={halfLtLen + END_WALL_OFF}
                 tex={endWallTex} flip={true} holes={rightEndHoles} type={rightEndType}
               />
             )}
@@ -3778,7 +4529,7 @@ function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, sib
           <>
             {hasLeftEnd && (
               <LeanToEndWall
-                innerX={adjXCenter - adjW / 2} outerX={adjXCenter - adjW / 2}
+                innerX={adjXCenter - adjW / 2 - END_WALL_OFF} outerX={adjXCenter - adjW / 2 - END_WALL_OFF}
                 innerH={attachH} outerH={ltH}
                 z={sign * (l / 2)} zOuter={sign * (l / 2 + ltW)}
                 isEndType tex={endWallTex} flip={false} type={leftEndType}
@@ -3786,7 +4537,7 @@ function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, sib
             )}
             {hasRightEnd && (
               <LeanToEndWall
-                innerX={adjXCenter + adjW / 2} outerX={adjXCenter + adjW / 2}
+                innerX={adjXCenter + adjW / 2 + END_WALL_OFF} outerX={adjXCenter + adjW / 2 + END_WALL_OFF}
                 innerH={attachH} outerH={ltH}
                 z={sign * (l / 2)} zOuter={sign * (l / 2 + ltW)}
                 isEndType tex={endWallTex} flip={true} type={rightEndType}
@@ -3818,6 +4569,7 @@ function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, sib
         )
       )}
 
+      {!straight && (<>
       {/* Roof edge trims — dark strips along all 4 edges of the lean-to roof */}
       {isSide ? (<>
         {/* Outer eave trim (along outer edge) */}
@@ -3860,8 +4612,11 @@ function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, sib
         </mesh>
       )}
 
+      </>)}
+
       {/* Lean-to wall openings (doors, windows, vents, frameouts, rollup doors) */}
       {hasAnyWall && <LeanToOpenings
+        outerOff={outerOff}
         isSide={isSide} sign={sign} halfW={halfW} ltW={ltW} ltH={ltH}
         l={l} adjXCenter={adjXCenter} adjW={adjW}
         halfLtLen={halfLtLen} ltLen={ltLen} openings={ltOpenings} wallColor={wallColor}
@@ -3869,7 +4624,7 @@ function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, sib
       />}
       {(onWallSelect || selectedWall) && (
         <LeanToWallSelection
-          side={side} isSide={isSide} sign={sign} halfW={halfW} ltW={ltW} ltH={ltH}
+          outerOff={outerOff} side={side} isSide={isSide} sign={sign} halfW={halfW} ltW={ltW} ltH={ltH}
           attachH={attachH} l={l} adjXCenter={adjXCenter} adjW={adjW} halfLtLen={halfLtLen}
           ltLen={ltLen} hasStorage={hasStorage} storageDepth={storageDepth}
           selectedWall={selectedWall} onSelect={onWallSelect}
@@ -3881,7 +4636,267 @@ function LeanToSystem({ grid, leanto, hostWall = null, roofColor, wallColor, sib
   );
 }
 
-function LeanToWallSelection({ side, isSide, sign, halfW, ltW, ltH, attachH, l, adjXCenter, adjW, halfLtLen, ltLen, hasStorage, storageDepth, selectedWall, onSelect }) {
+// ─── LEAN-TO WRAPAROUND CORNER ─────────────────────────────
+// A side lean-to set to wrap ("Standard Roofline") around the front or back
+// corner, with a lean-to on that end, fills the open corner square between
+// them: a hip roof (two triangles meeting on the diagonal), a corner post,
+// posts along both outer edges, eave beams, a hip rafter and trim. The seam
+// stays on the corner diagonal even when the two lean-tos differ in width,
+// leg height or pitch.
+function wrapCornerSpecs(leantos = []) {
+  const bySide = Object.fromEntries((leantos ?? []).map((lt) => [lt.side_key, lt]));
+  const specs = [];
+  const seen = new Set();
+  const add = (side, end) => {
+    const s = bySide[side];
+    const e = bySide[end];
+    const key = `${side}:${end}`;
+    if (!s || !e || seen.has(key)) return;
+    seen.add(key);
+    specs.push({ key, side: s, end, endLt: e });
+  };
+  for (const lt of leantos ?? []) {
+    if (lt.side_key === "left" || lt.side_key === "right") {
+      if (lt.wrapFront) add(lt.side_key, "front");
+      if (lt.wrapBack) add(lt.side_key, "back");
+    } else if (lt.side_key === "front" || lt.side_key === "back") {
+      if (lt.wrapLeft) add("left", lt.side_key);
+      if (lt.wrapRight) add("right", lt.side_key);
+    }
+  }
+  return specs;
+}
+
+function LeanToWrapCorner({ grid, leanto, endLeanto, endSide, roofColor, trimColor = TRIM_COLOR, roofOverhang = 0, sideRoofDir = "vertical", endRoofDir = "vertical" }) {
+  const { l, h, halfW } = grid;
+  const sx = leanto.side_key === "right" ? 1 : -1;
+  const sz = endSide === "back" ? 1 : -1;
+  const ovH = roofOverhang > 0 ? roofOverhang * SCALE : LEANTO_OVERHANG;
+  const lift = RIB_MAX_HEIGHT;                     // hip cap sits on the rib tops
+  // Each lean-to's roof plane, carried on into the corner:
+  // height = attach − slope × distance out from its wall.
+  const plane = (lt) => {
+    const W = (lt?.width_ft || 10) * SCALE;
+    const legH = (lt?.height_ft || 6) * SCALE;
+    const attach = h - (lt?.attachDropFt != null ? lt.attachDropFt * SCALE : LEANTO_DROP);
+    const slope = Math.max(1e-4, (attach - legH) / W);
+    const E = W + ovH;                             // roof edge past the posts
+    return { W, attach, slope, E, yOut: attach - slope * E };
+  };
+  const S = plane(leanto);     // side lean-to: slopes out along dx
+  const N = plane(endLeanto);  // end lean-to: slopes out along dz
+  const yS = (dx) => S.attach - S.slope * dx;
+  const yN = (dz) => N.attach - N.slope * dz;
+  // The seam always runs on the corner diagonal, (0,0) → (S.E, N.E), whatever
+  // the pitches: the side half takes the side lean-to's plane, the end half
+  // the end lean-to's. If the pitches differ, the halves meet at different
+  // heights on the diagonal; a thin filler under the hip cap closes that.
+  const onSide = (dx, dz) => dz * S.E <= dx * N.E;
+  const yAt = (dx, dz) => (onSide(dx, dz) ? yS(dx) : yN(dz));
+  const sideFrom = (dz) => (S.E * dz) / N.E;       // side half: dx ≥ this
+  const endFrom = (dx) => (N.E * dx) / S.E;        // end half: dz ≥ this
+  // dx: out from the side wall; dz: out past the end wall.
+  const pt = (dx, y, dz) => [sx * (halfW + dx), y, sz * (l / 2 + dz)];
+  // A straight plan line split at the diagonal: [from, to, height fn] pieces,
+  // each on its own half's plane.
+  const segs = (a, b) => {
+    const at = (t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+    const g = (t) => { const [x, z] = at(t); return x * N.E - z * S.E; };
+    const g0 = g(0);
+    const g1 = g(1);
+    const ts = g0 * g1 < 0 ? [0, g0 / (g0 - g1), 1] : [0, 1];
+    return ts.slice(1).map((t, i) => {
+      const m = at((ts[i] + t) / 2);
+      const y = onSide(m[0], m[1]) ? ([x]) => yS(x) : ([, z]) => yN(z);
+      return [at(ts[i]), at(t), y];
+    });
+  };
+  // Along the diagonal, t = 0 (inner corner) → 1 (outer corner): split where
+  // the two halves cross heights.
+  const diag = (t) => [S.E * t, N.E * t];
+  const dGap = (t) => yS(S.E * t) - yN(N.E * t);
+  const d0 = dGap(0);
+  const d1 = dGap(1);
+  const diagTs = d0 * d1 < 0 ? [0, d0 / (d0 - d1), 1] : [0, 1];
+
+  // Corner roof — the same rib panels as the lean-to roofs, one half per
+  // lean-to, each in its own pitch and roof style, cut on the diagonal.
+  const roofGeos = useMemo(() => {
+    // One half in local coords: x = out along its slope, z = along it.
+    // keepFrom(z): where it starts (vertical ribs); keepTo(x): where each rib ends (horizontal ribs).
+    const ribHalf = (roofDir, P, len, keepFrom, keepTo) => {
+      const dir = roofDir === "horizontal" ? "horizontal" : "vertical";
+      const g = createRibPanelGeometry({ zF: 0, zB: len, eave: [P.E, P.yOut], ridge: [0, P.attach], dir });
+      const pos = g.attributes.position;
+      const uv = g.attributes.uv;
+      for (let i = 0; i < pos.count; i++) {
+        if (dir === "horizontal") {
+          if (uv.getX(i) !== 1) continue;
+          pos.setZ(i, keepTo(P.E * (1 - uv.getY(i))));
+        } else {
+          // Slide each ridge-edge vertex (v = 1) toward its eave partner.
+          if (uv.getY(i) !== 1) continue;
+          const t = Math.min(1, Math.max(0, keepFrom(pos.getZ(i)) / P.E));
+          const j = i - 1;
+          pos.setXYZ(i, pos.getX(i) + (pos.getX(j) - pos.getX(i)) * t, pos.getY(i) + (pos.getY(j) - pos.getY(i)) * t, pos.getZ(i));
+        }
+      }
+      return g;
+    };
+    const toWorld = (g, swap) => {
+      const p = g.attributes.position;
+      for (let i = 0; i < p.count; i++) {
+        const [dx, dz] = swap ? [p.getZ(i), p.getX(i)] : [p.getX(i), p.getZ(i)];
+        p.setXYZ(i, ...pt(dx, p.getY(i), dz));
+      }
+      p.needsUpdate = true;
+      g.computeVertexNormals();
+      return g;
+    };
+    // Thin upright filler on the diagonal between the two halves' edges.
+    const fill = [];
+    for (let i = 1; i < diagTs.length; i++) {
+      const [ax, az] = diag(diagTs[i - 1]);
+      const [bx, bz] = diag(diagTs[i]);
+      const a1 = pt(ax, yS(ax), az);
+      const b1 = pt(bx, yS(bx), bz);
+      const b2 = pt(bx, yN(bz), bz);
+      const a2 = pt(ax, yN(az), az);
+      fill.push(...a1, ...b1, ...b2, ...a1, ...b2, ...a2);
+    }
+    const filler = new THREE.BufferGeometry();
+    filler.setAttribute("position", new THREE.Float32BufferAttribute(fill, 3));
+    filler.computeVertexNormals();
+    return [
+      toWorld(ribHalf(sideRoofDir, S, N.E, sideFrom, endFrom), false),
+      toWorld(ribHalf(endRoofDir, N, S.E, endFrom, sideFrom), true),
+      filler,
+    ];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sideRoofDir, endRoofDir, sx, sz, halfW, l, S.attach, S.slope, S.E, N.attach, N.slope, N.E]);
+  useEffect(() => () => roofGeos.forEach((g) => g.dispose()), [roofGeos]);
+
+  // Corner post plus posts about every 5 ft along both outer edges.
+  const bay = BAY_SPACING_FT * SCALE;
+  const nAlongEnd = Math.max(1, Math.round(N.W / bay));
+  const nAlongSide = Math.max(1, Math.round(S.W / bay));
+  const posts = [[S.W, N.W, Math.min(yS(S.W), yN(N.W))]];
+  for (let i = 1; i < nAlongEnd; i++) { const dz = (N.W * i) / nAlongEnd; posts.push([S.W, dz, yAt(S.W, dz)]); }
+  for (let i = 1; i < nAlongSide; i++) { const dx = (S.W * i) / nAlongSide; posts.push([dx, N.W, yAt(dx, N.W)]); }
+  // Eave beams under both outer edges, and the eave trim around the roof edge.
+  const beams = [...segs([S.W, 0], [S.W, N.W]), ...segs([S.W, N.W], [0, N.W])];
+  const trimPts = [...segs([S.E, 0], [S.E, N.E]), ...segs([S.E, N.E], [0, N.E])]
+    .flatMap(([p, q, y]) => [pt(p[0], y(p) - 0.01, p[1]), pt(q[0], y(q) - 0.01, q[1])]);
+  // Hip rafter (under the lower half) to the corner post; hip cap on the higher half.
+  const rafterT = Math.min(1, S.W / S.E);
+
+  return (
+    <group>
+      {roofGeos.map((g, i) => (
+        <mesh key={i} geometry={g} castShadow receiveShadow>
+          <meshStandardMaterial color={roofColor} roughness={0.42} metalness={0.35} flatShading side={THREE.DoubleSide} />
+        </mesh>
+      ))}
+      {posts.map(([dx, dz, top], i) => (
+        <SteelTube key={i} start={pt(dx, 0, dz)} end={pt(dx, top, dz)} size={LEANTO_TUBE} />
+      ))}
+      {beams.map(([p, q, y], i) => (
+        <SteelTube key={`b${i}`} start={pt(p[0], y(p) - 0.04, p[1])} end={pt(q[0], y(q) - 0.04, q[1])} size={LEANTO_TUBE} />
+      ))}
+      <SteelTube
+        start={pt(0, Math.min(yS(0), yN(0)) - 0.05, 0)}
+        end={pt(S.E * rafterT, Math.min(yS(S.E * rafterT), yN(N.E * rafterT)) - 0.05, N.E * rafterT)}
+        size={LEANTO_TUBE}
+      />
+      {diagTs.slice(1).map((t, i) => {
+        const [ax, az] = diag(diagTs[i]);
+        const [bx, bz] = diag(t);
+        return (
+          <SteelTube
+            key={`c${i}`}
+            start={pt(ax, Math.max(yS(ax), yN(az)) + lift + 0.02, az)}
+            end={pt(bx, Math.max(yS(bx), yN(bz)) + lift + 0.02, bz)}
+            size={0.05}
+            color={trimColor}
+          />
+        );
+      })}
+      <Line points={trimPts} color={trimColor} lineWidth={3} />
+    </group>
+  );
+}
+
+// ─── LEAN-TO WALL FLASHING ─────────────────────────────────
+// L-shaped transition flashing where a lean-to roof meets the building wall:
+// a smooth roof leg lying on the roof just above the rib tops, and a short
+// leg turned up the wall face (outside the gable fascia). Side lean-tos slope
+// along X (length along Z); end lean-tos slope along Z (length along X).
+const FLASH_ROOF_LEG = (6 / 12) * SCALE;   // 6" onto the roof
+const FLASH_WALL_LEG = (4 / 12) * SCALE;   // 4" up the wall
+const FLASH_T = 0.012;                      // sheet thickness (scene units)
+// End walls sit this far outside the frame line (same as EndWallMesh's wallZ).
+const END_WALL_OFF = MAIN_TUBE * 0.6;
+// Lean-to fascia band: just behind the wall plane so an enclosed host wall
+// (same plane) wins without z-fighting, while an open wall shows it flush.
+const FASCIA_OFF = END_WALL_OFF - 0.004;
+// Corner trim wraps the main corner post (MAIN_TUBE, centered on the corner):
+// this much larger on every side so it fully hides the gray post.
+const CORNER_POST_PAD = 0.006;
+
+function LeanToWallFlashing({ isSide, sign, halfW, l, attachH, ltW, drop, length, color, wallFace = 0.015 }) {
+  const slt = Math.hypot(ltW, drop) || 1;
+  const nRun = drop / slt;
+  const nUp = ltW / slt;
+  const lift = RIB_MAX_HEIGHT + FLASH_T / 2 + 0.004; // sit just above the rib tops
+  // Wall leg: a solid cover from the gable fascia face out past the main
+  // frame posts (MAIN_TUBE thick, centered on the wall line) so the corner
+  // posts don't hide its ends.
+  // wallFace = wall plane (prop): END_WALL_OFF for side and end lean-tos.
+  const wallDepth = Math.max(FLASH_T, MAIN_TUBE / 2 + 0.006 - wallFace); // → just outside the posts
+  const wallOff = wallFace + wallDepth / 2;            // center of the wall leg
+  const along = FLASH_ROOF_LEG / 2;                  // roof-leg center, down-slope from the wall
+
+  // Down-slope unit vector and roof-plane normal (world axes).
+  const d = isSide ? [sign * ltW / slt, -drop / slt, 0] : [0, -drop / slt, sign * ltW / slt];
+  const n = isSide ? [sign * nRun, nUp, 0] : [0, nUp, sign * nRun];
+  const p0 = isSide ? [sign * halfW, attachH, 0] : [0, attachH, sign * (l / 2)];
+  const roofPos = [0, 1, 2].map((i) => p0[i] + d[i] * along + n[i] * lift);
+
+  const mat = <meshStandardMaterial color={color} roughness={0.42} metalness={0.35} />;
+
+  if (isSide) {
+    return (
+      <group>
+        {/* Roof leg: box x = down-slope, y = thickness, z = length */}
+        <mesh position={roofPos} rotation={[0, 0, Math.atan2(-sign * drop, ltW)]} castShadow receiveShadow>
+          <boxGeometry args={[FLASH_ROOF_LEG, FLASH_T, length]} />
+          {mat}
+        </mesh>
+        {/* Wall leg */}
+        <mesh position={[sign * (halfW + wallOff), attachH + FLASH_WALL_LEG / 2, 0]} castShadow receiveShadow>
+          <boxGeometry args={[wallDepth, FLASH_WALL_LEG, length]} />
+          {mat}
+        </mesh>
+      </group>
+    );
+  }
+  return (
+    <group>
+      {/* Roof leg: box x = length, y = thickness, z = down-slope */}
+      <mesh position={roofPos} rotation={[Math.atan2(sign * drop, ltW), 0, 0]} castShadow receiveShadow>
+        <boxGeometry args={[length, FLASH_T, FLASH_ROOF_LEG]} />
+        {mat}
+      </mesh>
+      {/* Wall leg */}
+      <mesh position={[0, attachH + FLASH_WALL_LEG / 2, sign * (l / 2 + wallOff)]} castShadow receiveShadow>
+        <boxGeometry args={[length, FLASH_WALL_LEG, wallDepth]} />
+        {mat}
+      </mesh>
+    </group>
+  );
+}
+
+function LeanToWallSelection({ outerOff = 0, side, isSide, sign, halfW, ltW, ltH, attachH, l, adjXCenter, adjW, halfLtLen, ltLen, hasStorage, storageDepth, selectedWall, onSelect }) {
   const sideOutline = [[-ltW / 2, 0], [ltW / 2, 0],
     [ltW / 2, sign > 0 ? ltH : attachH], [-ltW / 2, sign > 0 ? attachH : ltH]];
   const endOutline = [[-ltW / 2, 0], [ltW / 2, 0],
@@ -3901,7 +4916,7 @@ function LeanToWallSelection({ side, isSide, sign, halfW, ltW, ltH, attachH, l, 
     <group>
       <WallPickTarget
         outline={wallRectangle(isSide ? ltLen : adjW, ltH)}
-        position={isSide ? [sign * (halfW + ltW), 0, 0] : [adjXCenter, 0, sign * (l / 2 + ltW)]}
+        position={isSide ? [sign * (halfW + ltW + outerOff), 0, 0] : [adjXCenter, 0, sign * (l / 2 + ltW)]}
         rotation={isSide ? [0, Math.PI / 2, 0] : [0, 0, 0]}
         target={{ section: side, wall: "outer" }} label="Outer Wall" selectedWall={selectedWall} onSelect={onSelect}
       />
@@ -3915,7 +4930,7 @@ function LeanToWallSelection({ side, isSide, sign, halfW, ltW, ltH, attachH, l, 
 // ─── LEAN-TO WALL OPENINGS ─────────────────────────────────
 // Renders doors, windows, vents, frameouts, rollup doors on lean-to walls.
 
-function LeanToOpenings({ isSide, sign, halfW, ltW, ltH, l, adjXCenter, adjW, halfLtLen, ltLen, openings, wallColor = null, hasStorage = false, storageDepth = 0 }) {
+function LeanToOpenings({ outerOff = 0, isSide, sign, halfW, ltW, ltH, l, adjXCenter, adjW, halfLtLen, ltLen, openings, wallColor = null, hasStorage = false, storageDepth = 0 }) {
   const allItems = useMemo(() => {
     const result = [];
     for (const [wallKey, items] of Object.entries(openings)) {
@@ -3963,7 +4978,7 @@ function LeanToOpenings({ isSide, sign, halfW, ltW, ltH, l, adjXCenter, adjW, ha
         let pos, rot;
         if (item.wallKey === "outer") {
           if (isSide) {
-            pos = [sign * (halfW + ltW) + sign * Z_OFFSET, sill + oh / 2, item.offset];
+            pos = [sign * (halfW + ltW + outerOff) + sign * Z_OFFSET, sill + oh / 2, item.offset];
             rot = [0, sign > 0 ? Math.PI / 2 : -Math.PI / 2, 0];
           } else {
             pos = [adjXCenter + item.offset, sill + oh / 2, sign * (l / 2 + ltW) + sign * Z_OFFSET];
@@ -4005,11 +5020,11 @@ function LeanToOpenings({ isSide, sign, halfW, ltW, ltH, l, adjXCenter, adjW, ha
         return (
           <group key={`lt-opening-${i}`} position={pos} rotation={rot}
             onDoubleClick={(e) => { e.stopPropagation(); setOpenMap((prev) => ({ ...prev, [openKey]: !prev[openKey] })); }}>
-            <Opening3D ow={ow} oh={oh} type={item.type} itemName={item.it?.name} wallColor={wallColor} open={!!openMap[openKey]} />
+            <Opening3D ow={ow} oh={oh} type={item.type} itemName={item.it?.name} wallColor={wallColor} open={!!openMap[openKey]} swing={doorSwingOf(item.it)} corners={rollupCornersOf(item.it)} />
             {/* Interior face — same assembly rotated 180° (reads as one door
                 from either side of the wall) */}
             <group rotation={[0, Math.PI, 0]}>
-              <Opening3D ow={ow} oh={oh} type={item.type} itemName={item.it?.name} wallColor={wallColor} open={!!openMap[openKey]} flip />
+              <Opening3D ow={ow} oh={oh} type={item.type} itemName={item.it?.name} wallColor={wallColor} open={!!openMap[openKey]} swing={doorSwingOf(item.it)} corners={rollupCornersOf(item.it)} flip />
             </group>
           </group>
         );
@@ -4033,7 +5048,8 @@ function leanToEndWallHoles(items = [], wallLenScene, wallH) {
     const sill = isYmovable(p.type)
       ? Math.min(Math.max(0, Number(it.sillFt ?? 0) * SCALE), Math.max(0, wallH - h))
       : 0;
-    return { cx: offset, w, y0: sill, y1: sill + h };
+    const chamfer = /45/.test(String(rollupCornersOf(it) ?? "")) ? Math.min(w * 0.1, h * 0.2) : 0;
+    return { cx: offset, w, y0: sill, y1: sill + h, chamfer };
   });
 }
 
@@ -4194,7 +5210,8 @@ function CameraController({ highlightedWall, grid, maxDim, storage = null, leant
         const sign = sectionKey === "right" || sectionKey === "back" ? 1 : -1;
         const ltW = (lt.width_ft || 10) * SCALE;
         const maxLen = isSide ? l : w;
-        const ltLen = lt.length_ft ? Math.min(lt.length_ft * SCALE, maxLen) : maxLen;
+        // End lean-tos span the full end wall (see LeanToSystem).
+        const ltLen = isSide && lt.length_ft ? Math.min(lt.length_ft * SCALE, maxLen) : maxLen;
         const depth = getLeanToStorageDepthFt(lt, ltLen / SCALE) * SCALE;
         const camTarget = isSide
           ? new THREE.Vector3(sign * (halfW + ltW / 2), elev, -ltLen / 2 + depth + dist)
@@ -4243,11 +5260,23 @@ function CameraController({ highlightedWall, grid, maxDim, storage = null, leant
 // camera snapshot after every user navigation (OrbitControls "end" event)
 // so the toolbar's undo/redo can walk back and forth through past views.
 
-function ViewerControlBridge({ apiRef, planApiRef, onNavSnapshot, maxDim, grid, center }) {
+function ViewerControlBridge({ apiRef, planApiRef, onNavSnapshot, maxDim, grid, center, fitBox = null, autoFit = true, homeX = MIRROR_X }) {
   const { camera, gl, scene, controls } = useThree();
   const anim = useRef(null);        // { pos, tgt } — smooth camera transition
-  const baseDist = useRef(null);    // initial camera distance (100% zoom)
+  const baseDist = useRef(null);    // 100% zoom distance (updated by auto-fit)
   const inited = useRef(false);
+  const fittedOnce = useRef(false);
+
+  // Distance (100% zoom) that frames the whole building in the current
+  // viewport: bounding-sphere radius over the narrower half-FOV (portrait /
+  // narrow canvases use the horizontal FOV). Falls back to maxDim * 1.3.
+  const fitDistance = () => {
+    if (!fitBox) return maxDim * 1.3;
+    const radius = 0.5 * Math.hypot(fitBox.sizeX, fitBox.sizeY, fitBox.sizeZ);
+    const vHalf = THREE.MathUtils.degToRad(camera.fov ?? 50) / 2;
+    const hHalf = Math.atan(Math.tan(vHalf) * (camera.aspect || 1));
+    return (radius / Math.sin(Math.min(vHalf, hHalf))) * FIT_MARGIN;
+  };
 
   // Smooth animated transitions (presets, reset, history jumps)
   useFrame(() => {
@@ -4345,11 +5374,15 @@ function ViewerControlBridge({ apiRef, planApiRef, onNavSnapshot, maxDim, grid, 
       snapshot,
       applyView,
       resetView: () => apiRef.current?.setView("home"),
-      setView: (name) => {
-        const d = maxDim * 1.3;
+      setView: (name, opts = {}) => {
+        // 100% = fitted distance; presets sit at DEFAULT_ZOOM (90%) of it.
+        const fit = fitDistance();
+        baseDist.current = fit;
+        const d = fit / DEFAULT_ZOOM;
         const elev = d * 0.5;
-        const positions = {
-          home: [-d * 0.64, grid.h * 0.68, -d * 0.77],
+        // Offsets from the orbit target (true building center).
+        const offsets = {
+          home: [homeX * d * 0.64, grid.h * 0.18, -d * 0.77],
           iso: [d * 0.9, d * 0.7, d * 0.8],
           front: [0, elev, -d],
           back: [0, elev, d],
@@ -4357,8 +5390,19 @@ function ViewerControlBridge({ apiRef, planApiRef, onNavSnapshot, maxDim, grid, 
           right: [MIRROR_X * d, elev, 0],
           top: [0, d * 1.15, 0.01],
         };
-        const p = positions[name];
-        if (p) applyView({ position: p, target: [center.x, grid.h / 2, center.z] });
+        const o = offsets[name];
+        if (!o) return;
+        const target = [center.x, grid.h / 2, center.z];
+        const position = [target[0] + o[0], target[1] + o[1], target[2] + o[2]];
+        if (opts.instant) {
+          anim.current = null;
+          camera.position.fromArray(position);
+          controls.target.fromArray(target);
+          camera.lookAt(controls.target);
+          controls.update();
+          return;
+        }
+        applyView({ position, target });
       },
       capture: () => {
         gl.render(scene, camera);
@@ -4370,7 +5414,28 @@ function ViewerControlBridge({ apiRef, planApiRef, onNavSnapshot, maxDim, grid, 
       inited.current = true;
       onNavSnapshot?.(snapshot());
     }
-  }, [camera, gl, scene, controls, apiRef, planApiRef, maxDim, grid, center, onNavSnapshot]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- fitDistance reads fitBox/camera (listed)
+  }, [camera, gl, scene, controls, apiRef, planApiRef, maxDim, grid, center, fitBox, onNavSnapshot, homeX]);
+
+  // Auto-fit: when the building's overall size or center changes (style,
+  // size, lean-tos, roof extension), re-frame at the home view. First run
+  // jumps instantly; later changes glide after a short debounce (typing /
+  // slider). Skipped in Top View and while a wall/lean-to focus is active —
+  // the focus-end effect returns home with the new fit.
+  const fitKey = fitBox
+    ? [fitBox.sizeX, fitBox.sizeY, fitBox.sizeZ, center.x, center.z].map((v) => Number(v).toFixed(2)).join("|")
+    : "";
+  useEffect(() => {
+    if (!controls || !autoFit || !fitKey || !apiRef.current?.setView) return;
+    if (!fittedOnce.current) {
+      fittedOnce.current = true;
+      apiRef.current.setView("home", { instant: true });
+      return;
+    }
+    const t = window.setTimeout(() => apiRef.current?.setView("home"), 250);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- refit only when the size key changes
+  }, [fitKey, controls]);
 
   // Record a view snapshot after each user navigation gesture
   useEffect(() => {
@@ -4425,7 +5490,7 @@ const VP_LABEL = {
   textTransform: "uppercase", letterSpacing: 0.4,
 };
 
-function ViewerToolbar({ apiRef, hist, onUndo, onRedo, onJump, display, setDisplay, onViewModeChange }) {
+function ViewerToolbar({ apiRef, hist, onUndo, onRedo, onJump, display, setDisplay, onViewModeChange, onDownloadPdf }) {
   const rootRef = useRef(null);
   const [open, setOpen] = useState(null); // { panel, anchorIdx } | null
   const [status, setStatus] = useState("");
@@ -4693,6 +5758,7 @@ function ViewerToolbar({ apiRef, hist, onUndo, onRedo, onJump, display, setDispl
       case "zoomOut": api?.zoomBy(1 / 1.2); break;
       case "undo": onUndo(); break;
       case "redo": onRedo(); break;
+      case "pdf": onDownloadPdf?.(); break;
       default: break;
     }
   };
@@ -4702,6 +5768,7 @@ function ViewerToolbar({ apiRef, hist, onUndo, onRedo, onJump, display, setDispl
   const buttons = [
     { action: "reset", panel: "views", icon: "rotate", title: "Views & reset" },
     { panel: "capture", icon: "image", title: "Save image" },
+    { action: "pdf", icon: "file-pdf", title: "Download perspective PDF" },
     { action: "rotL", panel: "rotate", icon: "rotate-left", title: "Rotate left" },
     { action: "rotR", panel: "rotate", icon: "rotate-right", title: "Rotate right" },
     { action: "zoomIn", panel: "zoom", icon: "magnifying-glass-plus", title: "Zoom in" },
@@ -4739,7 +5806,7 @@ function ViewerToolbar({ apiRef, hist, onUndo, onRedo, onJump, display, setDispl
                 }}
                 onMouseEnter={(e) => { if (!b.disabled && !isOpen && !b.highlight) e.currentTarget.style.background = "#f4f4f4"; }}
                 onMouseLeave={(e) => { if (!isOpen && !b.highlight) e.currentTarget.style.background = "transparent"; }}
-                onClick={() => { runQuickAction(b.action); toggle(b.panel, i); }}
+                onClick={() => { runQuickAction(b.action); if (b.panel) toggle(b.panel, i); else setOpen(null); }}
               >
                 <AppIcon icon={b.icon} />
               </button>
@@ -4760,8 +5827,8 @@ function ViewerToolbar({ apiRef, hist, onUndo, onRedo, onJump, display, setDispl
 // ─── VIEW MODE TOGGLE — 3D / Top View segmented pill ───────
 // Top-left of the viewport (reference design). Switches the camera between
 // the free 3D perspective and a straight top-down view. Returning to 3D
-// restores the exact camera the user had before entering Top View (or the
-// home (front-left) preset if none was captured).
+// always lands on the default (home, front-left) POV, fitted to the
+// building's current size, instantly (no glide from overhead).
 
 const VM_PILL = {
   display: "flex", alignItems: "center", gap: 2,
@@ -4777,17 +5844,14 @@ const VM_SEGMENT = {
 };
 
 function ViewModeToggle({ apiRef, mode, onModeChange, topView }) {
-  const savedView = useRef(null); // 3D camera to restore when leaving Top View
-
   const pick = (m) => {
     if (m === mode) return;
     const api = apiRef.current;
     if (m === "top") {
-      savedView.current = api?.snapshot() ?? null;
       api?.applyView(topView());
-    } else if (savedView.current) {
-      api?.applyView(savedView.current);
-      savedView.current = null;
+    } else if (api?.setView) {
+      // Back to 3D: default POV, fitted to the current building, no glide.
+      api.setView("home", { instant: true });
     } else {
       api?.resetView();
     }
@@ -4832,7 +5896,6 @@ function ViewModeToggle({ apiRef, mode, onModeChange, topView }) {
 // toolbar (flyout + magnifier buttons) drives the plan zoom through the
 // shared zoom API.
 
-const FP_BG = "#f2f2f2"; // mock backdrop behind the plan
 const FP_ZOOM_MAX = 12;  // zoom ceiling (100% = fitted view, like the 3D zoom)
 const FP_ZOOM_MIN = 0.2; // zoom-out floor — the plan can shrink to a thumbnail
 
@@ -4843,12 +5906,13 @@ const FP_ZOOM_MIN = 0.2; // zoom-out floor — the plan can shrink to a thumbnai
 function zoomPlanView(v, zoom, vb) {
   const z = Math.min(FP_ZOOM_MAX, Math.max(FP_ZOOM_MIN, zoom));
   const k = z / v.zoom;
-  const ax = vb?.width ? vb.width / 2 : 0;
-  const ay = vb?.height ? vb.height / 2 : 0;
+  // Anchor = viewBox centre (the drafting sheet's viewBox does not start at 0,0).
+  const ax = vb?.width ? (vb.x || 0) + vb.width / 2 : 0;
+  const ay = vb?.height ? (vb.y || 0) + vb.height / 2 : 0;
   return { zoom: z, tx: ax - (ax - v.tx) * k, ty: ay - (ay - v.ty) * k };
 }
 
-function TopViewFloorPlan({ grid, walls, openings, leantos, installationSurface, footprint, apiRef, watermark = false }) {
+function TopViewFloorPlan({ grid, walls, openings, leantos, apiRef, watermark = false }) {
   const svgRef = useRef(null);
   const containerRef = useRef(null);
   // Zoom/pan transform applied to the plan content: translate(pan) scale(zoom).
@@ -4893,11 +5957,11 @@ function TopViewFloorPlan({ grid, walls, openings, leantos, installationSurface,
     e.currentTarget.releasePointerCapture?.(e.pointerId);
   };
 
-  // Slab texture — same procedural look as the 3D installation surface.
-  const slabTexUrl = useMemo(() => {
-    const tex = makeSurfaceTexture(resolveSurfaceStyle(installationSurface), 512);
-    return tex.image.toDataURL("image/png");
-  }, [installationSurface]);
+  // Symbol legend — same entries as the printed Order Form floor plan.
+  const legendEntries = useMemo(
+    () => buildLegendEntries({ walls, openings, leantos }),
+    [walls, openings, leantos]
+  );
 
   useEffect(() => { viewRef.current = view; });
 
@@ -4919,7 +5983,7 @@ function TopViewFloorPlan({ grid, walls, openings, leantos, installationSurface,
   return (
     <div
       ref={containerRef}
-      style={{ position: "absolute", inset: 0, zIndex: 20, background: FP_BG, overflow: "hidden", touchAction: "none", cursor: "grab" }}
+      style={{ position: "absolute", inset: 0, zIndex: 20, background: "#ffffff", overflow: "hidden", touchAction: "none", cursor: "grab" }}
       role="img"
       aria-label="Building floor plan"
       onPointerDown={onPointerDown}
@@ -4934,20 +5998,30 @@ function TopViewFloorPlan({ grid, walls, openings, leantos, installationSurface,
         svgRef={svgRef}
         widthFt={grid.w / SCALE}
         lengthFt={grid.l / SCALE}
-        slabBounds={{
-          minX: footprint.minX / SCALE,
-          maxX: footprint.maxX / SCALE,
-          minZ: footprint.minZ / SCALE,
-          maxZ: footprint.maxZ / SCALE,
-        }}
         walls={walls}
         openings={openings}
         leantos={leantos}
-        slabTextureUrl={slabTexUrl}
-        showLabels
+        drafting
+        fit="xMidYMid meet"
+        hideScaleKey
         watermarkUrl={watermark ? WATERMARK_LOGO_URL : null}
         innerTransform={`translate(${view.tx},${view.ty}) scale(${view.zoom})`}
       />
+      {/* Symbol legend — bottom-left, same look as the printed floor plan,
+          with the grid scale key as its last row. */}
+      <div className="pof-legend" style={{ position: "absolute", left: 16, bottom: 72, width: 300, margin: 0, pointerEvents: "none" }}>
+        <div className="pof-legend-title">SYMBOL LEGEND</div>
+        {legendEntries.map((entry) => (
+          <div className="pof-legend-row" key={entry.label}>
+            <span className={`pof-legend-swatch pof-legend-swatch--${entry.symbol}`} />
+            <span>{entry.label}</span>
+          </div>
+        ))}
+        <div className="pof-legend-row">
+          <span style={{ width: 12, height: 12, flex: "0 0 auto", border: "1px solid #8f8f8f", background: "#ffffff" }} />
+          <span>{"= 1'-0\""}</span>
+        </div>
+      </div>
     </div>
   );
 }

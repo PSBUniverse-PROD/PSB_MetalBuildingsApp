@@ -5,6 +5,48 @@ import zipcodes from "zipcodes-us";
 import { createRegionAction, createZipCodeAction } from "./metalMasterDataConfig.actions.js";
 import { findLeantoFeature } from "./metalBuildings.data.js";
 
+// ─── PAGED READS ───────────────────────────────────────────
+// Supabase returns at most 1,000 rows per request. fetchAllRows pages a query
+// (buildQuery must return a fresh, ordered query each call) until a short
+// page; bulkLoadRegionLinks loads a region-link table for many ids in chunks.
+// Private helpers (not exported — this is a "use server" file).
+const PAGE_SIZE = 1000;
+const ID_CHUNK = 100;
+
+async function fetchAllRows(buildQuery) {
+  const all = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await buildQuery().range(from, from + PAGE_SIZE - 1);
+    if (error) throw new Error(error.message);
+    const rows = data ?? [];
+    all.push(...rows);
+    if (rows.length < PAGE_SIZE) break;
+  }
+  return all;
+}
+
+/** { [keyColumn value]: region_id[] } for every id, however many links exist. */
+async function bulkLoadRegionLinks(table, keyColumn, ids) {
+  if (!ids || ids.length === 0) return {};
+  const supabase = getSupabaseAdmin();
+  const map = {};
+  for (let i = 0; i < ids.length; i += ID_CHUNK) {
+    const chunk = ids.slice(i, i + ID_CHUNK);
+    const rows = await fetchAllRows(() => supabase
+      .from(table)
+      .select(`region_id, ${keyColumn}`)
+      .in(keyColumn, chunk)
+      .order(keyColumn, { ascending: true })
+      .order("region_id", { ascending: true }));
+    for (const row of rows) {
+      const key = row[keyColumn];
+      if (!map[key]) map[key] = [];
+      map[key].push(row.region_id);
+    }
+  }
+  return map;
+}
+
 // ─── STYLES ────────────────────────────────────────────────
 
 export async function loadStyles() {
@@ -445,12 +487,13 @@ export async function deleteFeature(featureId) {
 
 export async function loadMatrixPrices(featureId) {
   const supabase = getSupabaseAdmin();
-  const { data, error } = await supabase
+  // Paged: a feature can have more than 1,000 price rows.
+  const data = await fetchAllRows(() => supabase
     .from("metal_m_feature_matrix_price")
     .select("*, metal_s_style(name), metal_s_framing(framing_name)")
     .eq("feature_id", featureId)
-    .eq("is_active", true);
-  if (error) throw new Error(error.message);
+    .eq("is_active", true)
+    .order("matrix_price_id", { ascending: true }));
   return (data ?? []).map((row) => ({
     ...row,
     style_name: row.metal_s_style?.name ?? "—",
@@ -532,14 +575,29 @@ export async function loadRegionPriceMatrix(matrixPriceId) {
 export async function bulkLoadRegionPriceMatrix(matrixPriceIds) {
   if (!matrixPriceIds || matrixPriceIds.length === 0) return {};
   const supabase = getSupabaseAdmin();
-  const { data, error } = await supabase
-    .from("metal_m_region_price_matrix")
-    .select("id, region_id, matrix_price_id")
-    .in("matrix_price_id", matrixPriceIds);
-  if (error) throw new Error(error.message);
+  // Supabase returns at most 1,000 rows per request: query the ids in chunks
+  // and page each chunk until a short page, so no region link is dropped.
+  const ID_CHUNK = 100;
+  const PAGE = 1000;
+  const data = [];
+  for (let i = 0; i < matrixPriceIds.length; i += ID_CHUNK) {
+    const ids = matrixPriceIds.slice(i, i + ID_CHUNK);
+    for (let from = 0; ; from += PAGE) {
+      const { data: page, error } = await supabase
+        .from("metal_m_region_price_matrix")
+        .select("id, region_id, matrix_price_id")
+        .in("matrix_price_id", ids)
+        .order("id", { ascending: true })
+        .range(from, from + PAGE - 1);
+      if (error) throw new Error(error.message);
+      const rows = page ?? [];
+      data.push(...rows);
+      if (rows.length < PAGE) break;
+    }
+  }
 
   const map = {};
-  for (const row of data ?? []) {
+  for (const row of data) {
     const key = row.matrix_price_id;
     if (!map[key]) map[key] = [];
     map[key].push(row.region_id);
@@ -633,20 +691,7 @@ export async function deleteLegHeightPrice(legMatrixId) {
 }
 
 export async function bulkLoadRegionLegPriceMatrix(legMatrixIds) {
-  if (!legMatrixIds || legMatrixIds.length === 0) return {};
-  const supabase = getSupabaseAdmin();
-  const { data, error } = await supabase
-    .from("metal_m_region_legprice_matrix")
-    .select("region_id, leg_matrix_id")
-    .in("leg_matrix_id", legMatrixIds);
-  if (error) throw new Error(error.message);
-  const map = {};
-  for (const row of data ?? []) {
-    const key = row.leg_matrix_id;
-    if (!map[key]) map[key] = [];
-    map[key].push(row.region_id);
-  }
-  return map;
+  return bulkLoadRegionLinks("metal_m_region_legprice_matrix", "leg_matrix_id", legMatrixIds);
 }
 
 export async function insertRegionLegPriceMatrix(regionId, legMatrixId) {
@@ -679,21 +724,7 @@ export async function deleteRegionLegPriceMatrix(regionId, legMatrixId) {
  * Returns a Map: { option_id → region_id[] }
  */
 export async function bulkLoadRegionFeatureOption(optionIds) {
-  if (!optionIds || optionIds.length === 0) return {};
-  const supabase = getSupabaseAdmin();
-  const { data, error } = await supabase
-    .from("metal_m_region_feature_option")
-    .select("id, region_id, option_id")
-    .in("option_id", optionIds);
-  if (error) throw new Error(error.message);
-
-  const map = {};
-  for (const row of data ?? []) {
-    const key = row.option_id;
-    if (!map[key]) map[key] = [];
-    map[key].push(row.region_id);
-  }
-  return map;
+  return bulkLoadRegionLinks("metal_m_region_feature_option", "option_id", optionIds);
 }
 
 export async function insertRegionFeatureOption(regionId, optionId) {
@@ -788,9 +819,16 @@ export async function lookupRoofStyleBasePrice({ roofStyle, width, length, regio
  * to the region win, rows with no region restrictions ("All regions") are the
  * fallback.
  *
+ * Optional:
+ *   roofStyle     — "Vertical" | "Horizontal": rows with that roof_stye win,
+ *                   then rows with none, then any (each size has one row per
+ *                   roof style).
+ *   roundUpLength — use the shortest listed length at or above the lean-to's
+ *                   (an 18' lean is priced as 20') when no exact row exists.
+ *
  * Returns { base_price, matrix_price_id, source } or null if no match.
  */
-export async function lookupLeantoBasePrice({ width, length, height, regionId }) {
+export async function lookupLeantoBasePrice({ width, length, height, regionId, roofStyle = null, roundUpLength = false }) {
   const supabase = getSupabaseAdmin();
 
   const safeWidth = Number(width);
@@ -818,7 +856,7 @@ export async function lookupLeantoBasePrice({ width, length, height, regionId })
     .eq("feature_id", leantoFeatureId)
     .eq("is_active", true)
     .or(`width.eq.${safeWidth},width.is.null`)
-    .or(`length.eq.${safeLength},length.is.null`);
+    .or(roundUpLength ? `length.gte.${safeLength},length.is.null` : `length.eq.${safeLength},length.is.null`);
   if (safeHeight != null) query = query.or(`height.eq.${safeHeight},height.is.null`);
   const { data: candidates, error } = await query;
   if (error) throw new Error(error.message);
@@ -834,8 +872,18 @@ export async function lookupLeantoBasePrice({ width, length, height, regionId })
   const unrestricted = rows.filter((r) => !(r.metal_m_region_price_matrix ?? []).length);
 
   const exactHeight = (r) => safeHeight != null && r.height != null && Number(r.height) === safeHeight;
-  const match = regionMapped.find(exactHeight) ?? regionMapped[0]
-    ?? unrestricted.find(exactHeight) ?? unrestricted[0] ?? null;
+  const bucket = regionMapped.length ? regionMapped : unrestricted;
+  // Roof style: same roof_stye → no roof_stye → any row.
+  const wantRoof = String(roofStyle ?? "").trim().toLowerCase();
+  const roofOf = (r) => String(r.roof_stye ?? "").trim().toLowerCase();
+  const sameRoof = wantRoof ? bucket.filter((r) => roofOf(r) === wantRoof) : [];
+  const noRoof = wantRoof ? bucket.filter((r) => !roofOf(r)) : [];
+  const roofPool = sameRoof.length ? sameRoof : noRoof.length ? noRoof : bucket;
+  // Shortest length at or above the lean-to's (a NULL length matches any).
+  const lenOf = (r) => (r.length == null ? safeLength : Number(r.length));
+  const shortest = roofPool.length ? Math.min(...roofPool.map(lenOf)) : null;
+  const lenPool = roofPool.filter((r) => lenOf(r) === shortest);
+  const match = lenPool.find(exactHeight) ?? lenPool[0] ?? null;
   if (!match) return null;
 
   return {
@@ -908,6 +956,51 @@ export async function lookupConnectionFee({ length, regionId }) {
 }
 
 /**
+ * Look up the Wraparound Corner fee (per wrapped lean-to corner) from
+ * metal_s_feature_option: the "Wraparound Corner" feature's active option.
+ * Region: options mapped to the region win; options with no region
+ * restrictions ("All regions") are the fallback.
+ *
+ * Returns { price, option_id, name, source } or null if no match.
+ */
+export async function lookupWrapCornerFee({ regionId }) {
+  const supabase = getSupabaseAdmin();
+
+  const { data: featureRows, error: featureErr } = await supabase
+    .from("metal_s_feature")
+    .select("feature_id, name, render_key")
+    .eq("is_active", true);
+  if (featureErr) throw new Error(featureErr.message);
+
+  const clean = (v) => String(v ?? "").toLowerCase().replace(/[^a-z]/g, "");
+  const feature = (featureRows ?? []).find((f) => clean(f.name) === "wraparoundcorner" || clean(f.render_key) === "wraparoundcorner");
+  if (!feature?.feature_id) return null;
+
+  const { data: candidates, error } = await supabase
+    .from("metal_s_feature_option")
+    .select("*, metal_m_region_feature_option(region_id)")
+    .eq("feature_id", feature.feature_id)
+    .eq("is_active", true)
+    .order("sort_order", { ascending: true });
+  if (error) throw new Error(error.message);
+
+  const rows = candidates ?? [];
+  const regionMapped = rows.filter((r) =>
+    (r.metal_m_region_feature_option ?? []).some((m) => m.region_id === regionId)
+  );
+  const unrestricted = rows.filter((r) => !(r.metal_m_region_feature_option ?? []).length);
+  const match = regionMapped[0] ?? unrestricted[0] ?? null;
+  if (!match) return null;
+
+  return {
+    price: Number(match.price),
+    option_id: match.option_id,
+    name: match.name,
+    source: regionMapped.length ? "region" : "unrestricted",
+  };
+}
+
+/**
  * Look up a region-specific base price from the view.
  *
  * Queries metal_vw_region_feature_price_matrix for matching rows based on
@@ -929,7 +1022,10 @@ export async function lookupConnectionFee({ length, regionId }) {
  *            enclosed_ends_price, region_multiplier, region_name }
  * or null if no matching price.
  */
-export async function lookupRegionBasePrice({ featureId, regionId, styleId, width, length, framingId }) {
+// roofStyle (optional): "Vertical" | "Horizontal" — the configurator's Roofing
+// selection, matched against metal_m_feature_matrix_price.roof_stye. Rows are
+// preferred: same roof style → no roof style → any; then the framing tiers.
+export async function lookupRegionBasePrice({ featureId, regionId, styleId, width, length, framingId, roofStyle }) {
   const supabase = getSupabaseAdmin();
 
   // 1. Try region-specific match via the view.
@@ -957,19 +1053,35 @@ export async function lookupRegionBasePrice({ featureId, regionId, styleId, widt
   //    `find` resolves to the lowest-height row of each preference tier.
   let regionMatch = candidates[0];
   const matrixIds = candidates.map((r) => r.matrix_price_id).filter((id) => id != null);
-  if (framingId !== undefined && matrixIds.length > 0) {
-    const { data: framingRows, error: framingErr } = await supabase
+  const wantRoof = String(roofStyle ?? "").trim().toLowerCase();
+  if ((framingId !== undefined || wantRoof) && matrixIds.length > 0) {
+    // The view doesn't expose framing / roof_stye — read them from the base table.
+    const { data: extraRows, error: extraErr } = await supabase
       .from("metal_m_feature_matrix_price")
-      .select("matrix_price_id, framing")
+      .select("matrix_price_id, framing, roof_stye")
       .in("matrix_price_id", matrixIds);
-    if (framingErr) throw new Error(framingErr.message);
-    const framingById = new Map((framingRows ?? []).map((r) => [r.matrix_price_id, r.framing == null ? null : Number(r.framing)]));
-    const rowFraming = (r) => framingById.get(r.matrix_price_id) ?? null;
+    if (extraErr) throw new Error(extraErr.message);
+    const extraById = new Map((extraRows ?? []).map((r) => [r.matrix_price_id, r]));
+    const rowFraming = (r) => {
+      const f = extraById.get(r.matrix_price_id)?.framing;
+      return f == null ? null : Number(f);
+    };
+    const rowRoof = (r) => String(extraById.get(r.matrix_price_id)?.roof_stye ?? "").trim().toLowerCase();
+
+    // Roof Style tier: same roof style → rows with no roof style → all.
+    let pool = candidates;
+    if (wantRoof) {
+      const same = candidates.filter((r) => rowRoof(r) === wantRoof);
+      const blank = candidates.filter((r) => rowRoof(r) === "");
+      pool = same.length ? same : blank.length ? blank : candidates;
+    }
+
+    // Framing tier within the pool (unchanged rules).
     const exact = framingId == null
       ? null
-      : candidates.find((r) => rowFraming(r) != null && rowFraming(r) === Number(framingId));
-    const generic = candidates.find((r) => rowFraming(r) == null);
-    regionMatch = exact ?? generic ?? candidates[0];
+      : pool.find((r) => rowFraming(r) != null && rowFraming(r) === Number(framingId));
+    const generic = pool.find((r) => rowFraming(r) == null);
+    regionMatch = exact ?? generic ?? pool[0];
   }
 
   return {
@@ -1174,15 +1286,18 @@ export async function loadPanelTypes() {
 
 export async function loadPanelPricing(featureid) {
   const supabase = getSupabaseAdmin();
-  const { data, error } = await supabase
+  // Paged: Supabase returns at most 1,000 rows per request, and this feature
+  // has more (end + side walls), so later panel types were cut off.
+  // panel_pricing_id last keeps the order stable across pages.
+  const data = await fetchAllRows(() => supabase
     .from("metal_m_panel_pricing")
     .select("*, metal_s_panel_type(panel_name, location_type)")
     .eq("feature_id", featureid)
     .order("panel_type_id", { ascending: true })
     .order("width", { ascending: true })
     .order("max_width", { ascending: true })
-    .order("height", { ascending: true });
-  if (error) throw new Error(error.message);
+    .order("height", { ascending: true })
+    .order("panel_pricing_id", { ascending: true }));
   return (data ?? []).map((row) => ({
     ...row,
     panel_type_name: row.metal_s_panel_type?.panel_name ?? "—",
@@ -1235,20 +1350,7 @@ export async function deletePanelPricing(panelPricingId) {
 }
 
 export async function bulkLoadRegionPanelPriceMatrix(panelPricingIds) {
-  if (!panelPricingIds || panelPricingIds.length === 0) return {};
-  const supabase = getSupabaseAdmin();
-  const { data, error } = await supabase
-    .from("metal_m_region_panelprice_matrix")
-    .select("region_id, panel_pricing_id")
-    .in("panel_pricing_id", panelPricingIds);
-  if (error) throw new Error(error.message);
-  const map = {};
-  for (const row of data ?? []) {
-    const key = row.panel_pricing_id;
-    if (!map[key]) map[key] = [];
-    map[key].push(row.region_id);
-  }
-  return map;
+  return bulkLoadRegionLinks("metal_m_region_panelprice_matrix", "panel_pricing_id", panelPricingIds);
 }
 
 export async function insertRegionPanelPriceMatrix(regionId, panelPricingId) {
@@ -1561,6 +1663,7 @@ export async function upsertOption(row) {
     if (row.max_length !== undefined) payload.max_length = row.max_length;
     if (row.min_height !== undefined) payload.min_height = row.min_height;
     if (row.max_height !== undefined) payload.max_height = row.max_height;
+    if (row.wall_location !== undefined) payload.wall_location = row.wall_location;
     const { data, error } = await supabase
       .from("metal_s_feature_option")
       .update(payload)
@@ -1584,6 +1687,7 @@ export async function upsertOption(row) {
       max_length: row.max_length ?? null,
       min_height: row.min_height ?? null,
       max_height: row.max_height ?? null,
+      ...(row.wall_location !== undefined ? { wall_location: row.wall_location } : {}),
     })
     .select("*")
     .single();
@@ -1627,23 +1731,47 @@ export async function loadConfiguratorData() {
   if (featureIds.length === 0) return { styles: stylesRes.data ?? [], regions: regionsRes.data ?? [], features: [], matrixPrices: [], legHeightPrices: [], panelLocations: [], panelOptions: [], rates: [], options: [], framings: framingRes.data ?? [] };
 
   const [matrixRes, panelLocRes, panelOptRes, rateRes, optionRes, doorWindowRes, colorGroupRes, colorOptionRes, leantoStylesRes, leantoSidesRes, leantoPricesRes, leantoCompatRes, styleDefaultsRes, legHeightRes, panelPricingRes, panelTypesRes, panelPriceRegionRes] = await Promise.all([
-    supabase.from("metal_m_feature_matrix_price").select("*").in("feature_id", featureIds).eq("is_active", true),
+    // Paged: more than 1,000 matrix price rows (Width/Length lists come from these).
+    fetchAllRows(() => supabase.from("metal_m_feature_matrix_price").select("*").in("feature_id", featureIds).eq("is_active", true)
+      .order("matrix_price_id", { ascending: true }))
+      .then((data) => ({ data, error: null }), (error) => ({ data: null, error })),
     supabase.from("metal_s_panel_location").select("*").in("feature_id", featureIds).eq("is_active", true).order("sort_order", { ascending: true }),
     supabase.from("metal_s_panel_option").select("*").in("feature_id", featureIds).eq("is_active", true).order("sort_order", { ascending: true }),
     supabase.from("metal_m_feature_rate").select("*").in("feature_id", featureIds).eq("is_active", true),
-    supabase.from("metal_s_feature_option").select("*").in("feature_id", featureIds).eq("is_active", true).order("sort_order", { ascending: true }),
+    // Paged: Supabase caps one response at 1,000 rows and there are many size-band options.
+    (async () => {
+      const PAGE = 1000;
+      const all = [];
+      for (let from = 0; ; from += PAGE) {
+        const { data, error } = await supabase.from("metal_s_feature_option").select("*, metal_m_region_feature_option(region_id)")
+          .in("feature_id", featureIds).eq("is_active", true)
+          .order("sort_order", { ascending: true }).order("option_id", { ascending: true })
+          .range(from, from + PAGE - 1);
+        if (error) return { data: null, error };
+        all.push(...(data ?? []));
+        if ((data ?? []).length < PAGE) break;
+      }
+      return { data: all, error: null };
+    })(),
     supabase.from("metal_s_door_window_item").select("*").eq("is_active", true).order("sort_order", { ascending: true }),
     supabase.from("metal_s_color_group").select("*").in("feature_id", featureIds).eq("is_active", true).order("sort_order", { ascending: true }),
-    supabase.from("metal_s_color_option").select("*").eq("is_active", true).order("sort_order", { ascending: true }),
+    supabase.from("metal_s_color_option").select("*").eq("is_active", true).order("sort_order", { ascending: true }).order("color_option_id", { ascending: true }),
     supabase.from("metal_s_leanto_style").select("*").eq("is_active", true).order("sort_order", { ascending: true }),
     supabase.from("metal_s_leanto_side").select("*").eq("is_active", true).order("sort_order", { ascending: true }),
     supabase.from("metal_m_leanto_price").select("*").eq("is_active", true),
     supabase.from("metal_m_leanto_style_compat").select("*").eq("is_active", true),
     supabase.from("metal_s_style_default").select("*").eq("is_active", true),
-    supabase.from("metal_m_leg_price_matrix").select("leg_matrix_id, leg_height, price, leg_type_id, min_length, max_length").order("min_length", { ascending: true }).order("max_length", { ascending: true }).order("leg_height", { ascending: true }),
-    supabase.from("metal_m_panel_pricing").select("*, metal_s_panel_type(panel_name, location_type)").or(`feature_id.is.null,feature_id.in.(${featureIds.join(",")})`).order("panel_type_id", { ascending: true }).order("width", { ascending: true }).order("max_width", { ascending: true }).order("height", { ascending: true }),
+    // Paged (more than 1,000 rows possible); leg_matrix_id last keeps paging stable.
+    fetchAllRows(() => supabase.from("metal_m_leg_price_matrix").select("leg_matrix_id, leg_height, price, leg_type_id, min_length, max_length").order("min_length", { ascending: true }).order("max_length", { ascending: true }).order("leg_height", { ascending: true }).order("leg_matrix_id", { ascending: true }))
+      .then((data) => ({ data, error: null }), (error) => ({ data: null, error })),
+    // Paged (more than 1,000 rows possible); panel_pricing_id last keeps paging stable.
+    fetchAllRows(() => supabase.from("metal_m_panel_pricing").select("*, metal_s_panel_type(panel_name, location_type)").or(`feature_id.is.null,feature_id.in.(${featureIds.join(",")})`).order("panel_type_id", { ascending: true }).order("width", { ascending: true }).order("max_width", { ascending: true }).order("height", { ascending: true }).order("panel_pricing_id", { ascending: true }))
+      .then((data) => ({ data, error: null }), (error) => ({ data: null, error })),
     supabase.from("metal_s_panel_type").select("*").order("panel_type_id", { ascending: true }),
-    supabase.from("metal_m_region_panelprice_matrix").select("region_id, panel_pricing_id"),
+    // Paged: every wall-panel region link (more than 1,000 rows possible).
+    fetchAllRows(() => supabase.from("metal_m_region_panelprice_matrix").select("region_id, panel_pricing_id")
+      .order("panel_pricing_id", { ascending: true }).order("region_id", { ascending: true }))
+      .then((data) => ({ data, error: null })),
   ]);
 
   if (matrixRes.error) throw new Error(matrixRes.error.message);
@@ -1666,8 +1794,12 @@ export async function loadConfiguratorData() {
 
   // Region mappings for Per Item rows (metal_s_door_window_item). An item with
   // no mapping is the default price for every region.
-  const regionDoorWindowRes = await supabase.from("metal_m_region_door_window").select("region_id, item_id");
-  if (regionDoorWindowRes.error) throw new Error(regionDoorWindowRes.error.message);
+  // Paged: every door/window/bracket/anchor region link.
+  const regionDoorWindowRes = {
+    data: await fetchAllRows(() => supabase.from("metal_m_region_door_window").select("region_id, item_id")
+      .order("item_id", { ascending: true }).order("region_id", { ascending: true })),
+    error: null,
+  };
 
   // Sales Tool → Custom Adjustments types (metal_s_custom_adjustment). Non-fatal:
   // an error (e.g. table not created yet) just leaves the list empty.
@@ -1677,6 +1809,15 @@ export async function loadConfiguratorData() {
     .or("is_active.is.null,is_active.eq.true")
     .order("sort", { ascending: true, nullsFirst: false })
     .order("option_name", { ascending: true });
+
+  // Color categories for the Colors tab. Non-fatal: an error (e.g. table not
+  // created yet) just leaves the colors without category sections.
+  const colorCategoryRes = await supabase
+    .from("metal_s_color_category")
+    .select("category_id, category_name, sort")
+    .or("is_active.is.null,is_active.eq.true")
+    .order("sort", { ascending: true, nullsFirst: false })
+    .order("category_id", { ascending: true });
 
   return {
     styles: stylesRes.data ?? [],
@@ -1693,6 +1834,7 @@ export async function loadConfiguratorData() {
     customAdjustmentTypes: customAdjustmentRes.error ? [] : (customAdjustmentRes.data ?? []),
     colorGroups: colorGroupRes.data ?? [],
     colorOptions: colorOptionRes.data ?? [],
+    colorCategories: colorCategoryRes.error ? [] : (colorCategoryRes.data ?? []),
     leantoStyles: leantoStylesRes.data ?? [],
     leantoSides: leantoSidesRes.data ?? [],
     leantoPrices: leantoPricesRes.data ?? [],
@@ -1763,6 +1905,19 @@ export async function deleteColorGroup(colorGroupId) {
 
 // ─── COLOR OPTIONS ─────────────────────────────────────────
 
+// All color categories, inactive ones included, so colors that already use
+// an inactive category still show it.
+export async function loadColorCategories() {
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from("metal_s_color_category")
+    .select("category_id, category_name, sort, is_active")
+    .order("sort", { ascending: true, nullsFirst: false })
+    .order("category_id", { ascending: true });
+  if (error) throw new Error(error.message);
+  return data ?? [];
+}
+
 export async function loadColorOptions(colorGroupId) {
   const supabase = getSupabaseAdmin();
   const { data, error } = await supabase
@@ -1780,7 +1935,7 @@ export async function upsertColorOption(row) {
   if (row.color_option_id) {
     const { data, error } = await supabase
       .from("metal_s_color_option")
-      .update({ name: row.name, hex_code: row.hex_code, upcharge: row.upcharge, sort_order: row.sort_order ?? 0 })
+      .update({ name: row.name, hex_code: row.hex_code, upcharge: row.upcharge, sort_order: row.sort_order ?? 0, category_id: row.category_id ?? null })
       .eq("color_option_id", row.color_option_id)
       .select("*")
       .single();
@@ -1789,7 +1944,7 @@ export async function upsertColorOption(row) {
   }
   const { data, error } = await supabase
     .from("metal_s_color_option")
-    .insert({ color_group_id: row.color_group_id, name: row.name, hex_code: row.hex_code, upcharge: row.upcharge ?? 0, sort_order: row.sort_order ?? 0 })
+    .insert({ color_group_id: row.color_group_id, name: row.name, hex_code: row.hex_code, upcharge: row.upcharge ?? 0, sort_order: row.sort_order ?? 0, category_id: row.category_id ?? null })
     .select("*")
     .single();
   if (error) throw new Error(error.message);
@@ -2019,20 +2174,7 @@ export async function deleteDoorWindowItem(itemId) {
 // ─── REGION DOOR / WINDOW ──────────────────────────────────
 
 export async function bulkLoadRegionDoorWindow(itemIds) {
-  if (!itemIds || itemIds.length === 0) return {};
-  const supabase = getSupabaseAdmin();
-  const { data, error } = await supabase
-    .from("metal_m_region_door_window")
-    .select("region_id, item_id")
-    .in("item_id", itemIds);
-  if (error) throw new Error(error.message);
-  const map = {};
-  for (const row of data ?? []) {
-    const key = row.item_id;
-    if (!map[key]) map[key] = [];
-    map[key].push(row.region_id);
-  }
-  return map;
+  return bulkLoadRegionLinks("metal_m_region_door_window", "item_id", itemIds);
 }
 
 export async function insertRegionDoorWindow(regionId, itemId) {

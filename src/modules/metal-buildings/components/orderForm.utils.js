@@ -13,7 +13,7 @@
 import { parseOpening } from "../data/openings";
 import { isLeanToWithStorage } from "../data/leanToStorage";
 
-const ORDER_FORM_COMPANY = {
+export const ORDER_FORM_COMPANY = {
   name: "Premium Steel Buildings, Inc.",
   street: "1810 Troy Avenue",
   cityStateZip: "New Castle, IN 47362",
@@ -55,7 +55,7 @@ const LEGEND_CATALOG = [
  * (main + lean-to walls; storage lean-tos are closed) and the opening types
  * parseOpening draws (main walls + lean-to walls, incl. storage partitions).
  */
-function buildLegendEntries({ walls = {}, openings = {}, leantos = [] }) {
+export function buildLegendEntries({ walls = {}, openings = {}, leantos = [] }) {
   const isClosed = (v) => v === true || v === "enclosed";
   const used = { closed: false, open: false, types: new Set() };
   const mark = (v) => { if (isClosed(v)) used.closed = true; else used.open = true; };
@@ -134,7 +134,7 @@ function toAdjustmentItem(row) {
 // " Lean" so "Lean-To Openings" never matches.
 const LEANTO_SECTION_RE = / Lean$/;
 
-function formatOrderDate(date) {
+export function formatOrderDate(date) {
   return date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 }
 
@@ -160,7 +160,7 @@ function toOrderItem(row) {
  * @param {Array}  args.colorRows— [{ label, value, hex }] for the Colors column
  */
 export function buildOrderForm({ params = {}, sections = [], summary = {}, colorRows = [] }) {
-  const { selectedStyle, width, length, height, zipCode, zipCity, zipStateCode, walls = {}, openings = {}, leantos = [] } = params;
+  const { selectedStyle, width, length, height, lowSideHeight = null, zipCode, zipCity, zipStateCode, walls = {}, openings = {}, leantos = [] } = params;
 
   // Index Structure Details rows by label for the Building Info columns.
   const structureRows = sections.find((s) => s.title === "Structure Details")?.items ?? [];
@@ -231,7 +231,7 @@ export function buildOrderForm({ params = {}, sections = [], summary = {}, color
       size: {
         width: `${width}'`,
         frameLength: `${length}'`,
-        legHeight: `${height}'`,
+        legHeight: lowSideHeight != null && lowSideHeight !== "" ? `${height}'x${lowSideHeight}'` : `${height}'`,
       },
       colors: colorRows,
       anchoring,

@@ -17,13 +17,13 @@ import {
   calcTotalPanelPrice,
   lookupWallPanelPrices,
   lookupWallPanelPrice,
-  getCustomWallOptions,
+  getCustomWallChoices,
+  resolveCustomWallRow,
   findCustomWallRow,
   deriveCustomRenderType,
   leantoCustomWallItems,
   leantoWallLabel,
   deriveCustomSidingStyle,
-  calcCustomTotalWallPrice,
   formatCurrency,
   lookupLegHeightPrice as lookupLegHeightPriceClient,
   lookupOptionByDimensions,
@@ -34,7 +34,10 @@ import {
   mergeDimValue,
   buildDefaultRoofOverhangAddOn,
   parseOpeningDimensions,
+  lookupCustomFrameoutPrice,
+  lookupRollupSealPrice,
   resolveDefaultColorSelections,
+  resolveDefaultWallSelections,
   resolveSelectedColorOption,
   resolveDefaultAddOns,
   resolveDefaultOpenings,
@@ -42,13 +45,14 @@ import {
   formatUpcharge,
   formatColorLabel,
   isColorGroupVisible,
+  isRollupColorGroup,
 } from "../data/metalBuildings.data";
 import EstimateDetailsDrawer from "../components/EstimateDetailsDrawer";
 import { buildEstimate } from "../components/estimateDrawer.utils";
-import { getStyleProfile, isFeatureAllowed, isAccessoryAllowed, resolveStyleKey, getDefaultWallMode } from "../data/styleProfiles";
+import { getStyleProfile, isFeatureAllowed, isAccessoryAllowed, resolveStyleKey, getDefaultWallMode, getStyleDefaultSetup, getBasePriceStyleId } from "../data/styleProfiles";
 import { getStyleIconPath } from "../data/styleIcons";
-import { resolveOpeningType } from "../data/openings";
-import { findRegionByZipCode, addZipCodeAction, lookupZipDetailsAction, lookupRegionBasePrice, lookupRoofStyleBasePrice, lookupLeantoBasePrice, lookupConnectionFee, lookupLegHeightPrice, findSnowLoadByZipCode, addSnowLoadForZipCode, findSnowLoadRateByWidth } from "../data/metalBuildings.actions";
+import { parseOpening, resolveOpeningType, doorSwingOptions, doorSwingOf, ROLLUP_CORNERS, rollupCornersOf, ROLLUP_SEALS, ROLLUP_OPENERS, rollupSealOf, rollupOpenerOf, EASY_OPENER_FEE_NAME, hasRollupOpener } from "../data/openings";
+import { loadConfiguratorData, findRegionByZipCode, addZipCodeAction, lookupZipDetailsAction, lookupRegionBasePrice, lookupRoofStyleBasePrice, lookupLeantoBasePrice, lookupConnectionFee, lookupWrapCornerFee, lookupLegHeightPrice, findSnowLoadByZipCode, addSnowLoadForZipCode, findSnowLoadRateByWidth } from "../data/metalBuildings.actions";
 import useTaxRate from "../components/useTaxRate";
 import "./configuratorV1.css";
 
@@ -235,6 +239,18 @@ const STORAGE_DEPTHS = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 // Center Storage opening buckets — one list per selectable storage wall.
 const EMPTY_STORAGE_OPENINGS = { outer: [], inner: [], front_end: [], back_end: [], left_end: [], right_end: [] };
 
+// Starting Center Storage of a style's design (Utility), or no storage.
+function buildDefaultStorage(style, doorWindowItems) {
+  const storage = getStyleDefaultSetup(style)?.storage;
+  const doors = (storage?.doors ?? []).map((door) => ({ ...door, wall: "front" }));
+  return {
+    added: !!storage,
+    location: storage?.location ?? "none",
+    depthFt: storage?.depthFt ?? 9,
+    openings: { ...EMPTY_STORAGE_OPENINGS, inner: resolveDefaultOpenings(doorWindowItems, doors).front },
+  };
+}
+
 // Storage wall keys — used to route 3D drag moves into the storageOpenings
 // bucket instead of the center-section doorWindowSelections bucket.
 const STORAGE_WALL_KEYS = new Set(Object.keys(EMPTY_STORAGE_OPENINGS));
@@ -242,7 +258,7 @@ const STORAGE_WALL_KEYS = new Set(Object.keys(EMPTY_STORAGE_OPENINGS));
 // Shared move plumbing for an opening list (center or storage): writes posFt
 // (feet from wall center) and a sillFt that only applies to windows/vents/
 // frameouts (doors stay on the floor). Returns the new list, or null to bail.
-function applyOpeningMove(list, idx, posFt, sillFt = 0) {
+function applyOpeningMove(list, idx, posFt, sillFt, wallLenFt) {
   if (!list || idx < 0 || idx >= list.length) return null;
   const next = [...list];
   const item = next[idx];
@@ -256,6 +272,62 @@ function applyOpeningMove(list, idx, posFt, sillFt = 0) {
     ? Math.max(0, Number(sillFt) || 0)
     : 0;
   next[idx] = { ...item, posFt, sillFt: sill };
+  const freePos = nearestFreePos(next, idx, wallLenFt);
+  if (freePos == null) return null; // no room: stay where it was
+  next[idx].posFt = freePos;
+  return next;
+}
+
+// ─── OPENING OVERLAP ───────────────────────────────────────
+const OPENING_GAP_FT = 0.5; // smallest gap left between two openings when dragging
+// Leg spacing along the side walls — matches BuildingPreviewV2's BAY_SPACING_FT.
+const LEG_SPACING_FT = 5;
+
+// Where each opening sits on its wall (feet), as the 3D view draws it.
+function openingBoxes(list, wallLenFt) {
+  const parsed = list.map(parseOpening);
+  const spacing = wallLenFt / (parsed.filter(Boolean).length + 1);
+  let slot = 0;
+  return list.map((item, i) => {
+    const p = parsed[i];
+    if (!p) return null;
+    slot += 1;
+    const bottom = p.type === "window" || p.type === "vent" ? Number(item.sillFt) || 0 : 0;
+    return { pos: item.posFt ?? spacing * slot - wallLenFt / 2, width: p.wFt, bottom, top: bottom + p.hFt };
+  });
+}
+
+const sameHeight = (a, b) => a.bottom < b.top - 0.01 && b.bottom < a.top - 0.01;
+
+// Closest position to the dragged one that clears the other openings (null = none).
+function nearestFreePos(list, idx, wallLenFt) {
+  const boxes = openingBoxes(list, wallLenFt);
+  const me = boxes[idx];
+  if (!me) return list[idx].posFt;
+  const maxPos = wallLenFt / 2 - me.width / 2 - 0.25;
+  const others = boxes.filter((b, i) => b && i !== idx && sameHeight(me, b));
+  const reach = (b) => (me.width + b.width) / 2 + OPENING_GAP_FT;
+  return [me.pos, ...others.flatMap((b) => [b.pos - reach(b), b.pos + reach(b)])]
+    .filter((pos) => Math.abs(pos) <= maxPos + 0.01 && others.every((b) => Math.abs(pos - b.pos) >= reach(b) - 0.01))
+    .sort((a, b) => Math.abs(a - me.pos) - Math.abs(b - me.pos))[0] ?? null;
+}
+
+// Spread a wall's openings evenly, only when two of them overlap.
+function spreadIfOverlapping(list, wallLenFt) {
+  const boxes = openingBoxes(list, wallLenFt)
+    .map((b, i) => (b ? { ...b, i } : null))
+    .filter(Boolean)
+    .sort((a, b) => a.pos - b.pos);
+  const clash = boxes.some((a, n) => boxes.slice(n + 1).some((b) =>
+    sameHeight(a, b) && b.pos - a.pos < (a.width + b.width) / 2 - 0.01));
+  if (!clash) return list;
+  const gap = (wallLenFt - boxes.reduce((sum, b) => sum + b.width, 0)) / (boxes.length + 1);
+  const next = [...list];
+  let edge = -wallLenFt / 2;
+  for (const b of boxes) {
+    next[b.i] = { ...list[b.i], posFt: edge + gap + b.width / 2 };
+    edge += gap + b.width;
+  }
   return next;
 }
 
@@ -423,7 +495,7 @@ function parseItemDimensions(name) {
 // items keep the renderer's pure auto-spacing.
 function placeOpeningInWall(list, entry, wallLenFt) {
   const hasPinned = list.some((e) => e.posFt != null);
-  if (!hasPinned) return [...list, entry];
+  if (!hasPinned) return spreadIfOverlapping([...list, entry], wallLenFt);
   const spacing = wallLenFt / (list.length + 1);
   const snapshot = list.map((e, i) => (e.posFt != null ? e : { ...e, posFt: spacing * (i + 1) - wallLenFt / 2 }));
   const wOf = (e) => parseItemDimensions(e.name)?.widthFt ?? 3;
@@ -440,7 +512,7 @@ function placeOpeningInWall(list, entry, wallLenFt) {
   if (cursor < half) gaps.push([cursor, half]);
   gaps.sort((a, b) => (b[1] - b[0]) - (a[1] - a[0]));
   const gap = gaps[0];
-  return [...snapshot, { ...entry, posFt: gap ? (gap[0] + gap[1]) / 2 : 0 }];
+  return spreadIfOverlapping([...snapshot, { ...entry, posFt: gap ? (gap[0] + gap[1]) / 2 : 0 }], wallLenFt);
 }
 
 // Structural clearance rules
@@ -477,6 +549,17 @@ function getWallHeightFt(section, buildingHeight, leantos, wallKey) {
   }
   return lt.height_ft;
 }
+
+// True when a wall runs across the building (front/back direction).
+function isEndWall(section, wallKey, storage) {
+  if (section === "center") return wallKey === "front" || wallKey === "back";
+  const host = section === "storage" ? storage?.location : section;
+  const hostIsEnd = host === "front" || host === "back";
+  return wallKey === "outer" || wallKey === "inner" ? hostIsEnd : !hostIsEnd;
+}
+
+const customFrameoutName = (w, h) => `${w}' x ${h}' Custom Frameout`;
+const isCustomFrameout = (item) => String(item?.item_id ?? "").startsWith("custom-frameout");
 
 function validateItemForWall(item, existingItems, wallWidthFt, wallHeightFt) {
   const dims = parseItemDimensions(item.name);
@@ -575,14 +658,30 @@ function emptyAddZipDraft() {
 // the drawer overlays the panel exactly.
 const RIGHT_PANEL_WIDTH = "30%";
 
-export default function ConfiguratorView({ data }) {
-  const { styles, features, matrixPrices, legHeightPrices, panelLocations, panelOptions, panelPricing, panelTypes, panelPriceRegions, rates, options, framings, doorWindowItems: legacyDoorWindowItems, regionDoorWindow, customAdjustmentTypes = [], colorGroups, colorOptions, leantoStyles, leantoSides, leantoPrices, leantoCompat, styleDefaults } = data;
-  // Window variants come from the active Windows feature options. Other opening
-  // types keep their metal_s_door_window_item rows. IDs stay namespaced by source.
-  const doorWindowItems = useMemo(
-    () => mergeActiveWindowOptions(legacyDoorWindowItems, features, options),
-    [legacyDoorWindowItems, features, options]
-  );
+export default function ConfiguratorView({ data: initialData }) {
+  // Prices and options. Reloaded when a tab is clicked (openTab below); the
+  // customer's choices live in their own state and are kept.
+  const [data, setData] = useState(initialData);
+  const [pricesLoading, setPricesLoading] = useState(false);
+  const priceReloadRef = useRef({ busy: false, at: 0 });
+  const reloadPrices = useCallback(async () => {
+    const reload = priceReloadRef.current;
+    // One reload at a time, at most every 10 seconds.
+    if (reload.busy || Date.now() - reload.at < 10000) return;
+    reload.busy = true;
+    setPricesLoading(true);
+    try {
+      setData(await loadConfiguratorData());
+      reload.at = Date.now();
+    } catch (err) {
+      console.error("Price reload failed:", err); // keep the prices already shown
+    } finally {
+      reload.busy = false;
+      setPricesLoading(false);
+    }
+  }, []);
+  const { styles, features, matrixPrices, legHeightPrices, panelLocations, panelOptions, panelPricing, panelTypes, panelPriceRegions, rates, options, framings, doorWindowItems: legacyDoorWindowItems, regionDoorWindow, customAdjustmentTypes = [], colorGroups, colorOptions, colorCategories = [], leantoStyles, leantoSides, leantoPrices, leantoCompat, styleDefaults } = data;
+  
 
   // ─── FULL-BLEED LAYOUT (remove parent padding/max-width) ──
   useEffect(() => {
@@ -601,6 +700,14 @@ export default function ConfiguratorView({ data }) {
     styles.find((s) => s.render_key === "rib_type")?.style_id ?? styles[0]?.style_id ?? null
   );
   const [selectedRegion, setSelectedRegion] = useState(null);
+
+  // Window and Frameout variants come from their active feature options and
+  // follow the delivery region. Other opening types keep their
+  // metal_s_door_window_item rows. IDs stay namespaced by source.
+  const doorWindowItems = useMemo(
+    () => mergeActiveWindowOptions(legacyDoorWindowItems, features, options, selectedRegion?.region_id ?? null),
+    [legacyDoorWindowItems, features, options, selectedRegion]
+  );
 
   // ─── REGION-SPECIFIC BASE PRICE ────────────────────────────
   const [regionBasePriceResult, setRegionBasePriceResult] = useState(null);
@@ -916,12 +1023,24 @@ export default function ConfiguratorView({ data }) {
   const isTripleWideStyle = String(selectedStyle?.name ?? "").toLowerCase().replace(/\s+/g, " ").trim() === "triple wide";
   // Profile reference sizes that override the DB style defaults: Triple Wide
   // (30×30×10) and Loafing Shed (12×30×12). Names kept for the existing callers.
-  const tripleWideSize = (isTripleWideStyle || resolveStyleKey(selectedStyle) === "loafing_shed")
+  // Free Standing Lean To (12×20×9×7) uses its profile size too.
+  // Straight Roof Barn sets its center size in its default design (by name).
+  const tripleWideSize = (isTripleWideStyle || resolveStyleKey(selectedStyle) === "loafing_shed" || resolveStyleKey(selectedStyle) === "free_standing_lean_to")
     ? getStyleProfile(resolveStyleKey(selectedStyle)).defaultSetup?.size
-    : null;
+    : (getStyleDefaultSetup(selectedStyle)?.size ?? null);
   const tripleWideWidth = tripleWideSize?.width;
   const tripleWideLength = tripleWideSize?.length;
   const tripleWideHeight = tripleWideSize?.height;
+  // Styles whose design also sets add-ons: Triple Wide and Utility.
+  // Straight Roof Barn: center and side lean-tos share one roof.
+  const straightRoof = !!getStyleDefaultSetup(selectedStyle)?.straightRoof;
+  // Styles whose design lists lean-tos (Wraparound Lean-Tos) also set add-ons.
+  const appliesSetupAddons = isTripleWideStyle || straightRoof || !!getStyleDefaultSetup(selectedStyle)?.storage || !!getStyleDefaultSetup(selectedStyle)?.leantos;
+  // A lean-to must be narrower than its host; on a straight roof it may be equal.
+  const leantoWidthFits = (v, host) => v < host || (straightRoof && v === host);
+
+  // Style whose base structure rows are used (RV Cover → A Frame Carport).
+  const priceStyleId = getBasePriceStyleId(selectedStyle, styles);
 
   const handleStyleChange = (styleId) => {
     setSelectedStyleId(styleId);
@@ -930,8 +1049,8 @@ export default function ConfiguratorView({ data }) {
   // Dimension values for current style. The style's metal_s_style defaults are
   // merged into the offered lists so the SIZE selectors can always display the
   // applied default size.
-  const widths = useMemo(() => mergeDimValue(mergeDimValue(getUniqueDimensionValues(matrixPrices, baseFeatureId, selectedStyleId, "width"), selectedStyle?.default_width), tripleWideWidth), [matrixPrices, baseFeatureId, selectedStyleId, selectedStyle, tripleWideWidth]);
-  const lengths = useMemo(() => mergeDimValue(mergeDimValue(getUniqueDimensionValues(matrixPrices, baseFeatureId, selectedStyleId, "length"), selectedStyle?.default_length), tripleWideLength), [matrixPrices, baseFeatureId, selectedStyleId, selectedStyle, tripleWideLength]);
+  const widths = useMemo(() => mergeDimValue(mergeDimValue(getUniqueDimensionValues(matrixPrices, baseFeatureId, priceStyleId, "width"), selectedStyle?.default_width), tripleWideWidth), [matrixPrices, baseFeatureId, priceStyleId, selectedStyle, tripleWideWidth]);
+  const lengths = useMemo(() => mergeDimValue(mergeDimValue(getUniqueDimensionValues(matrixPrices, baseFeatureId, priceStyleId, "length"), selectedStyle?.default_length), tripleWideLength), [matrixPrices, baseFeatureId, priceStyleId, selectedStyle, tripleWideLength]);
   const heights = useMemo(() => mergeDimValue(mergeDimValue(getLegHeightValues(legHeightPrices, baseFeatureId, selectedStyleId), selectedStyle?.default_height), tripleWideHeight), [legHeightPrices, baseFeatureId, selectedStyleId, selectedStyle, tripleWideHeight]);
 
   // Default size comes from metal_s_style.default_width/default_length/
@@ -966,7 +1085,10 @@ export default function ConfiguratorView({ data }) {
     : null;
   // Leg Height dropdown label: "12'" — or for the Loafing Shed "12'x9'", each
   // option showing its own low side (same rule as loafingLowEave).
-  const legHeightLabel = (v) => (isLoafingShed
+  // Free Standing Lean To: "9'x7'" — the low side is always 2' below the high side.
+  const legHeightLabel = (v) => (isFreeStandingLeanto
+    ? `${v}'x${Math.max(1, v - 2)}'`
+    : isLoafingShed
     ? `${v}'x${Math.max(4, Math.round(v - width * (getStyleProfile(resolveStyleKey(selectedStyle))?.rendering?.monoSlopePitch ?? 0.25)))}'`
     : `${v}'`);
 
@@ -1003,19 +1125,8 @@ export default function ConfiguratorView({ data }) {
     setWidth(value);
     if (zipCode) loadSnowLoadForZip(zipCode, { quiet: true });
   };
-  // Snap the Front eave onto the offered height list, strictly below the Back.
-  const snapFrontHeight = useCallback((desired, backH) => {
-    const opts = heights.filter((v) => v < backH);
-    if (!opts.length) return Math.max(1, backH - 2);
-    return opts.reduce((best, v) => (Math.abs(v - desired) < Math.abs(best - desired) ? v : best), opts[0]);
-  }, [heights]);
-  const [frontHeight, setFrontHeight] = useState(() => Math.max(4, height - 2));
-  // Front eave must stay strictly below the Back eave (derive-safe).
-  const frontHeightOptions = useMemo(() => heights.filter((v) => v < height), [heights, height]);
-  const effFrontHeight = useMemo(
-    () => (frontHeightOptions.includes(frontHeight) ? frontHeight : snapFrontHeight(Math.max(1, height - 2), height)),
-    [frontHeightOptions, frontHeight, snapFrontHeight, height]
-  );
+  // Free Standing Lean To Front (low) eave: always 2' below the Leg Height (9'x7').
+  const effFrontHeight = Math.max(1, height - 2);
 
   // ─── STYLE-DRIVEN OPTIONS STATE ──────────────────────────
   const DEFAULT_ROOFING = "Vertical";
@@ -1035,7 +1146,8 @@ export default function ConfiguratorView({ data }) {
   const [guttersSelection, setGuttersSelection] = useState("No Gutters");
   const [rainGuttersSelection, setRainGuttersSelection] = useState(DEFAULT_RAIN_GUTTERS);
   // J-Trim UI selection (Sides & Ends tab) — UI state only, not wired to pricing.
-  const [jTrimSelection, setJTrimSelection] = useState("Add J-Trim (Sides)");
+  // The label shown (jTrimSelection) is derived below, once the walls are known.
+  const [jTrimAdded, setJTrimAdded] = useState(true);
   // Downspout count (0-10) — legacy input for the rate-based
   // calculateGutterPricing call. The "Number of Downspouts" UI field below
   // (uiDownspoutCount) drives the actual downspout price via
@@ -1058,10 +1170,21 @@ export default function ConfiguratorView({ data }) {
     setRoofing(DEFAULT_ROOFING);
     // Loafing Shed: Roof Pitch is hidden — keep it on the profile's fixed
     // pitch (3/12) so the estimate/pricing never use a hidden default.
-    const fixedRoofPitch = resolveStyleKey(selectedStyle) === "loafing_shed"
-      ? getStyleProfile("loafing_shed").structureDefaults?.roofPitch ?? null
+    // Free Standing Lean To: same rule — Roof Pitch is hidden and fixed (3/12).
+    const fixedPitchKey = ["loafing_shed", "free_standing_lean_to"].includes(resolveStyleKey(selectedStyle))
+      ? resolveStyleKey(selectedStyle)
       : null;
-    setRoofPitch(fixedRoofPitch ?? getRoofPitchOptionNames(features, options)[0] ?? "");
+    const fixedRoofPitch = fixedPitchKey
+      ? getStyleProfile(fixedPitchKey).structureDefaults?.roofPitch ?? null
+      : null;
+    // A style's design can set the starting pitch (RV Cover: 3/12). It is matched
+    // to the listed options, so "3/12" and "3:12" both work.
+    const pitchNames = getRoofPitchOptionNames(features, options);
+    const setupPitch = getStyleDefaultSetup(selectedStyle)?.roofPitch;
+    const designPitch = setupPitch
+      ? pitchNames.find((p) => normalizePitchName(p) === normalizePitchName(setupPitch))
+      : null;
+    setRoofPitch(fixedRoofPitch ?? designPitch ?? pitchNames[0] ?? "");
     setRoofOverhang(buildDefaultRoofOverhangAddOn(features, options, selectedStyle)?.description ?? DEFAULT_ROOF_OVERHANG);
     setRoofOverhangMultiplier(0);
     setRoofPitchMultiplier(0);
@@ -1070,7 +1193,8 @@ export default function ConfiguratorView({ data }) {
     setDownspoutCount(0);
     // Side is reset to the default above, so seed its matching downspout default.
     setUiDownspoutCount(getDefaultDownspoutCount(selectedStyle, DEFAULT_RAIN_GUTTERS));
-  }, [selectedStyleId, features, options, selectedStyle]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- style change only; a price reload must not reset the customer's choices
+  }, [selectedStyleId]);
 
   // ─── Fetch roof-style base price ───────────────────────────
   // Re-run when roofing, dimensions, or region change
@@ -1094,7 +1218,7 @@ export default function ConfiguratorView({ data }) {
       }
     })();
     return () => { cancelled = true; };
-  }, [roofing, width, length, selectedRegion]);
+  }, [roofing, width, length, selectedRegion, data]); // data: look up again after a price reload
 
   // ─── Fetch leg-height price ────────────────────────────────
   // Re-run when region, style, or dimensions change.
@@ -1164,7 +1288,7 @@ export default function ConfiguratorView({ data }) {
     return () => { cancelled = true; };
   }, [selectedRegion, selectedStyleId, width, length, height, baseFeatureId, legHeightPrices, matrixPrices]);
 
-  const [wallMode, setWallMode] = useState(() => getDefaultWallMode(initStyle));
+  const [wallMode, setWallMode] = useState(() => (getStyleDefaultSetup(initStyle)?.walls ? "custom" : getDefaultWallMode(initStyle)));
 
   const panelFeature = features.find((f) => f.pricing_type === "PANEL");
   const [wallSelections, setWallSelections] = useState({});
@@ -1189,11 +1313,28 @@ export default function ConfiguratorView({ data }) {
     markWallsTouched([locationId]);
   }, [markWallsTouched]);
 
+  // J-Trim wording: Custom walls with a panel cover sides and ends; otherwise
+  // it is only for the sides that have a lean-to.
+  const hasCustomWallPanel = wallMode === "custom" && panelLocations.some((loc) => {
+    const row = findCustomWallRow(panelPricing, wallSelections[loc.location_id]);
+    return !!row && deriveCustomRenderType(row) !== false;
+  });
+  const jTrimOptions = hasCustomWallPanel
+    ? { none: "None", add: "Add J-Trim (Sides & Ends)" }
+    : { none: "None on Sides", add: "Add J-Trim (Sides)" };
+  const jTrimSelection = jTrimAdded ? jTrimOptions.add : jTrimOptions.none;
+
   // ─── PANEL STATE ─────────────────────────────────────────
 
   // Siding direction
-  const sidingFeature = features.find((f) => f.render_key === "siding_panel");
+  const sidingFeature = features.find((f) =>
+    f.render_key === "siding_panel" || String(f.name ?? "").trim().toLowerCase().replace(/\s+/g, " ") === "siding panel");
   const sidingOptions = useMemo(() => (sidingFeature ? options.filter((o) => o.feature_id === sidingFeature.feature_id) : []), [sidingFeature, options]);
+  // Database options, or built-in Horizontal / Vertical (no price) when none are configured.
+  const sidingOptionsAll = useMemo(() => (sidingOptions.length > 0 ? sidingOptions : [
+    { option_id: -1, name: "Horizontal", price: 0 },
+    { option_id: -2, name: "Vertical", price: 0 },
+  ]), [sidingOptions]);
   const [sidingOptionId, setSidingOptionId] = useState(null);
 
   // ─── ADD-ONS STATE ───────────────────────────────────────
@@ -1209,9 +1350,9 @@ export default function ConfiguratorView({ data }) {
     const panelUpgradeDefault = buildPanelUpgradeDefault(features, options);
     if (panelUpgradeDefault) initial[panelUpgradeDefault.featureId] = panelUpgradeDefault;
     // Triple Wide: apply the profile defaultSetup.addons (Trusses + Engineer
-    // Certified) on first load.
-    if (isTripleWideStyle) {
-      Object.assign(initial, resolveDefaultAddOns(features, options, getStyleProfile(resolveStyleKey(selectedStyle)).defaultSetup?.addons));
+    // Certified) on first load. Utility does the same.
+    if (appliesSetupAddons) {
+      Object.assign(initial, resolveDefaultAddOns(features, options, getStyleDefaultSetup(selectedStyle)?.addons));
     }
     return initial;
   });
@@ -1250,9 +1391,9 @@ export default function ConfiguratorView({ data }) {
       };
     }
     // Triple Wide: merge the profile defaultSetup.addons (Trusses + Engineer
-    // Certified) into the DB style defaults.
-    if (isTripleWideStyle) {
-      Object.assign(newAddOns, resolveDefaultAddOns(features, options, getStyleProfile(resolveStyleKey(selectedStyle)).defaultSetup?.addons));
+    // Certified) into the DB style defaults. Utility does the same.
+    if (appliesSetupAddons) {
+      Object.assign(newAddOns, resolveDefaultAddOns(features, options, getStyleDefaultSetup(selectedStyle)?.addons));
     }
     // Default installation surface to "Concrete" whenever defaults are reset
     const surfaceDefault = buildInstallationSurfaceDefault(features, options);
@@ -1290,7 +1431,7 @@ export default function ConfiguratorView({ data }) {
   // gauges quickly).
   const basePriceReqRef = useRef(0);
   const fetchRegionBasePrice = useCallback(async (framingId) => {
-    if (!selectedRegion || !baseFeatureId || !selectedStyleId) {
+    if (!selectedRegion || !baseFeatureId || !priceStyleId) {
       setRegionBasePriceResult(null);
       return;
     }
@@ -1299,16 +1440,18 @@ export default function ConfiguratorView({ data }) {
       const result = await lookupRegionBasePrice({
         featureId: baseFeatureId,
         regionId: selectedRegion.region_id,
-        styleId: selectedStyleId,
+        styleId: priceStyleId,
         width,
         length,
         framingId,
+        // Roofing (Vertical / Horizontal) → matrix row roof_stye.
+        roofStyle: roofing,
       });
       if (reqId === basePriceReqRef.current) setRegionBasePriceResult(result);
     } catch (err) {
       if (reqId === basePriceReqRef.current) setRegionBasePriceResult(null);
     }
-  }, [selectedRegion, baseFeatureId, selectedStyleId, width, length]);
+  }, [selectedRegion, baseFeatureId, priceStyleId, width, length, roofing]);
 
   // ─── FRAMING GAUGE EVENT ─────────────────────────────────
   // Explicit event wiring: selecting a gauge immediately triggers the base
@@ -1323,7 +1466,7 @@ export default function ConfiguratorView({ data }) {
   // the selected gauge (metal_m_feature_matrix_price.framing).
   useEffect(() => {
     fetchRegionBasePrice(selectedFramingId);
-  }, [fetchRegionBasePrice, selectedFramingId]);
+  }, [fetchRegionBasePrice, selectedFramingId, data]);
 
   // ─── DOORS & WINDOWS STATE ───────────────────────────────
   // The Doors & Windows feature: a PER_ITEM feature in a door/window category.
@@ -1333,19 +1476,22 @@ export default function ConfiguratorView({ data }) {
     (f) => f.pricing_type === "PER_ITEM" && /door|window/i.test(String(f.category ?? ""))
   );
   // Seeded from the style profile's defaultSetup openings (e.g. Garage:
-  // front 10×10 roll-up + left prehung door and window); styles without
+  // front 10×10 roll-up + right prehung door and window); styles without
   // a defaultSetup start with empty walls.
   const [doorWindowSelections, setDoorWindowSelections] = useState(() =>
-    resolveDefaultOpenings(doorWindowItems, getStyleProfile(resolveStyleKey(selectedStyle)).defaultSetup?.openings)
+    resolveDefaultOpenings(doorWindowItems, getStyleDefaultSetup(selectedStyle)?.openings)
   );
 
   // ─── COLORS STATE ────────────────────────────────────────
   const colorFeature = features.find((f) => f.pricing_type === "COLOR");
+  // Category opened per color group ({ [color_group_id]: section key }).
+  // Display only; empty = the selected color's category.
+  const [openColorCategory, setOpenColorCategory] = useState({});
   const [colorSelections, setColorSelections] = useState(() =>
     resolveDefaultColorSelections(
       colorGroups,
       colorOptions,
-      getStyleProfile(resolveStyleKey(selectedStyle)).defaultSetup?.colors
+      getStyleDefaultSetup(selectedStyle)?.colors
     )
   );
 
@@ -1369,20 +1515,26 @@ export default function ConfiguratorView({ data }) {
   }, [collapsedLeantos]);
 
   // ─── STORAGE STATE (Center Storage — UI only, not wired to pricing/3D yet) ──
-  const [storageAdded, setStorageAdded] = useState(false);
-  const [storageLocation, setStorageLocation] = useState("none");
+  const [initStorage] = useState(() => buildDefaultStorage(selectedStyle, doorWindowItems));
+  const [storageAdded, setStorageAdded] = useState(initStorage.added);
+  const [storageLocation, setStorageLocation] = useState(initStorage.location);
   const [storageCollapsed, setStorageCollapsed] = useState(false);
-  const [storageDepth, setStorageDepth] = useState(9);
-  const [storageOpenings, setStorageOpenings] = useState(() => ({ ...EMPTY_STORAGE_OPENINGS }));
+  const [storageDepth, setStorageDepth] = useState(initStorage.depthFt);
+  const [storageOpenings, setStorageOpenings] = useState(initStorage.openings);
   // Center Storage preview config -- geometry plus its inner-wall openings.
   const storageConfig = useMemo(
     () => (storageAdded && storageLocation !== "none" ? { location: storageLocation, depthFt: storageDepth, openings: storageOpenings } : null),
     [storageAdded, storageLocation, storageDepth, storageOpenings]
   ); // default 9' per the mockup
 
+  // Lean-to types mapped to the style. A style with none of its own uses the
+  // types of the style its base prices come from (Straight Roof Barn → A Frame
+  // Carport), so its default lean-tos still appear.
   const compatibleLeantoStyleIds = useMemo(() => {
-    return [...new Set((leantoCompat ?? []).filter((c) => c.style_id === selectedStyleId).map((c) => c.leanto_style_id))];
-  }, [leantoCompat, selectedStyleId]);
+    const idsFor = (styleId) => [...new Set((leantoCompat ?? []).filter((c) => c.style_id === styleId).map((c) => c.leanto_style_id))];
+    const own = idsFor(selectedStyleId);
+    return own.length || priceStyleId === selectedStyleId ? own : idsFor(priceStyleId);
+  }, [leantoCompat, selectedStyleId, priceStyleId]);
   const availableLeantoStyles = useMemo(() => {
     const seenNames = new Set();
     return (leantoStyles ?? []).filter((s) => {
@@ -1440,7 +1592,24 @@ export default function ConfiguratorView({ data }) {
   // "Items on wall" list.
   const [selectedOpening, setSelectedOpening] = useState(null);
   const [rightPanelMode, setRightPanelMode] = useState("building");
+  const openTab = (mode) => {
+    setRightPanelMode(mode);
+    reloadPrices();
+  };
   const [editingItemIdx, setEditingItemIdx] = useState(null);
+  // "Items on wall" panel: whole list open/closed, and the doors whose options
+  // (Door Swing) the user has collapsed — "<section>:<wall>:<idx>". Doors
+  // start expanded.
+  const [itemsOnWallOpen, setItemsOnWallOpen] = useState(true);
+  const [collapsedItemKeys, setCollapsedItemKeys] = useState(() => new Set());
+  const toggleItemOptions = (key) => setCollapsedItemKeys((prev) => {
+    const next = new Set(prev);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  });
+  // Open Custom Frameout panel: { idx (null = new item), width, height }.
+  const [customFrameout, setCustomFrameout] = useState(null);
   const [constraintWarning, setConstraintWarning] = useState(null);
   const [leantoFocusTick, setLeantoFocusTick] = useState(0);
 
@@ -1450,8 +1619,10 @@ export default function ConfiguratorView({ data }) {
   if (prevWallSection !== currentWallSection) {
     setPrevWallSection(currentWallSection);
     setEditingItemIdx(null);
+    setCustomFrameout(null);
     setConstraintWarning(null);
-    setSelectedOpening(null);
+    // Keep the selection only when it is on the wall being opened.
+    setSelectedOpening((cur) => (cur && `${cur.section}|${cur.wall}` === currentWallSection ? cur : null));
   }
 
   // Change section and reset wall to a sensible default
@@ -1460,13 +1631,16 @@ export default function ConfiguratorView({ data }) {
     setActiveWall(sectionKey === "center" ? "right" : sectionKey === "storage" ? "inner" : "outer");
   }, []);
 
-  const handlePreviewWallSelect = useCallback(({ section, wall }) => {
+  // openingPressed: the click landed on a door/window, so open that item's
+  // wall and keep it selected.
+  const handlePreviewWallSelect = useCallback(({ section, wall }, openingPressed = false) => {
+    const opening = openingPressed ? selectedOpening : null;
     setRightPanelMode("openings");
-    setActiveSection(section);
-    setActiveWall(wall);
-    setSelectedOpening(null);
+    setActiveSection(opening?.section ?? section);
+    setActiveWall(opening?.wall ?? wall);
+    if (!opening) setSelectedOpening(null);
     setLeantoFocusTick((tick) => tick + 1);
-  }, []);
+  }, [selectedOpening]);
 
   // ─── SIDES & ENDS: wall mode presets ─────────────────────
   // Plain function (only used in onClick handlers; no memoization needed).
@@ -1532,7 +1706,9 @@ export default function ConfiguratorView({ data }) {
   // Load" (priced automatically from the delivery ZIP + width) and "Other
   // Fees" (shown in the Others tab — otherFeesFeatures below).
   // "Truss Bow" has its own Commercial-only Extra Bows section (below).
-  const HIDDEN_MATERIAL_FEATURES = new Set(["panel", "panels", "snow load", "other fees", "truss bow", "foam enclosure", "foam enclosure package"]);
+  // "Wraparound Corner" is priced automatically from the lean-to corner wraps.
+  // "Door Seal" is picked per roll-up door (Doors & Windows → Seal Options).
+  const HIDDEN_MATERIAL_FEATURES = new Set(["panel", "panels", "snow load", "other fees", "connection fee", "connection fees", "truss bow", "foam enclosure", "foam enclosure package", "wraparound corner", "door seal", "door seals"]);
   const materialSectionFeatures = useMemo(
     () => {
       const list = filteredOtherFeatures.filter((f) =>
@@ -1632,6 +1808,38 @@ export default function ConfiguratorView({ data }) {
       (isFrameGaugeFeature(f) || ["RATE", "FIXED", "PER_WALL"].includes(f.pricing_type))),
     [filteredOtherFeatures]
   );
+  // Easy Roller opener price — the "Easy Door Opener" option of Other Fees
+  // (region-filtered `options`, same source as the Other Fees checkboxes).
+  // Charged once per roll-up door with the opener picked.
+  const easyOpenerOption = useMemo(() => {
+    const ids = new Set(otherFeesFeatures.map((f) => f.feature_id));
+    return options.find((o) => ids.has(o.feature_id) && o.is_active !== false && EASY_OPENER_FEE_NAME.test(String(o.name ?? ""))) ?? null;
+  }, [otherFeesFeatures, options]);
+  const easyOpenerPrice = Number(easyOpenerOption?.price) || 0;
+  // Roll-up seal price — "Door Seal" feature options, by the door's width
+  // (and height for Brush Seal) and region. null = no row for this size.
+  const doorSealFeature = useMemo(
+    () => (features ?? []).find((f) => /^door\s+seals?$/i.test(String(f.name ?? "").trim())) ?? null,
+    [features]
+  );
+  const rollupSealPriceFor = useCallback((item, sealName = rollupSealOf(item)) => {
+    if (!sealName || sealName === ROLLUP_SEALS[0] || !doorSealFeature) return sealName === ROLLUP_SEALS[0] ? 0 : null;
+    const p = parseOpening(item);
+    if (!p) return null;
+    return lookupRollupSealPrice({ options, featureId: doorSealFeature.feature_id, sealName, widthFt: p.wFt, heightFt: p.hFt, regionId: selectedRegion?.region_id });
+  }, [doorSealFeature, options, selectedRegion]);
+  // Charged amount for a placed roll-up's picked seal (0 when none / no row).
+  const rollupSealPriceOf = useCallback((item) => Number(rollupSealPriceFor(item)) || 0, [rollupSealPriceFor]);
+  // "Connection Fee" — moved from Materials to the Others tab; same selector
+  // and pricing as in Materials (radio options).
+  const connectionFeeFeatures = useMemo(
+    () => filteredOtherFeatures.filter((f) => {
+      const n = String(f.name ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+      return (n === "connection fee" || n === "connection fees") &&
+        (isFrameGaugeFeature(f) || ["RATE", "FIXED", "PER_WALL"].includes(f.pricing_type));
+    }),
+    [filteredOtherFeatures]
+  );
 
   // ─── SECTIONS LIST (Center + lean-tos) ───────────────────
   const sections = useMemo(() => {
@@ -1705,9 +1913,12 @@ export default function ConfiguratorView({ data }) {
     return 0; // Pricing requires region + style configured
   }, [baseFeature, regionBasePriceResult]);
 
+  // Free Standing Lean To: no separate Roof Style price — its Base Structure
+  // price already depends on the Roofing selection (matrix row roof_stye).
   const roofStyleBasePrice = useMemo(() => {
+    if (isFreeStandingLeanto) return 0;
     return Number(roofStyleBasePriceResult?.base_price ?? 0);
-  }, [roofStyleBasePriceResult]);
+  }, [roofStyleBasePriceResult, isFreeStandingLeanto]);
 
   // Snow Load upcharge — (Base Structure Price + Leg Height Price) × the
   // snow load upcharge rate (width + ZIP snow load tier). 0 without a rate.
@@ -1790,7 +2001,7 @@ export default function ConfiguratorView({ data }) {
     const locationType = isSide ? "side" : "end";
     const capLocationType = isSide ? "end" : "side";
 
-    const priceOf = (wallSpan, wallHeight, type, roundUpSpan = false) =>
+    const priceOf = (wallSpan, wallHeight, type, roundUpSpan = false, prorate = false) =>
       lookupWallPanelPrice({
         panelPricing,
         panelTypes,
@@ -1802,13 +2013,16 @@ export default function ConfiguratorView({ data }) {
         width: wallSpan,
         height: wallHeight,
         roundUpSpan,
+        prorate,
       });
 
     const outer = priceOf(span, outerHeight, locationType);
     const inner = priceOf(span, innerHeight, locationType);
     // End caps span only the storage depth (e.g. 9'), usually narrower than
     // any wall pricing row — price them at the next available size up.
-    const cap = priceOf(depth, outerHeight, capLocationType, true);
+    // Front/back storage: the left and right sides are charged by the storage
+    // depth (15' of a 20' wall price = 15/20).
+    const cap = priceOf(depth, outerHeight, capLocationType, true, !isSide);
     const prices = isSide
       ? {
           rightSide: location === "right" ? outer : inner,
@@ -1831,6 +2045,27 @@ export default function ConfiguratorView({ data }) {
 
   const storageWallTotal = storageWallPrices?.total ?? 0;
 
+  // Custom walls: each selected panel's price row for this size and region.
+  // Side walls span the building length, end walls the building width.
+  const customWallRows = useMemo(() => {
+    if (wallMode !== "custom") return {};
+    const rows = {};
+    for (const loc of panelLocations) {
+      const selectedId = wallSelections[loc.location_id];
+      if (!selectedId) continue;
+      const row = resolveCustomWallRow({
+        panelPricing,
+        panelPriceRegions,
+        regionId: selectedRegion?.region_id ?? null,
+        panelPricingId: selectedId,
+        span: loc.location_type === "end" ? width : length,
+        height,
+      });
+      if (row) rows[loc.location_id] = row;
+    }
+    return rows;
+  }, [wallMode, panelLocations, wallSelections, panelPricing, panelPriceRegions, selectedRegion, width, length, height]);
+
   const panelPrice = useMemo(() => {
     if (!panelFeature) return 0;
     if (wallMode === "enclosed") {
@@ -1844,46 +2079,107 @@ export default function ConfiguratorView({ data }) {
       const endCount = panelLocations.filter((l) => l.location_type === "end").length;
       return endCount * Number(wallPanelPrices.gableEnd);
     }
-    const locs = panelLocations.filter((l) => l.feature_id === panelFeature.feature_id);
     if (wallMode === "custom") {
-      // Custom walls are priced flat from metal_m_panel_pricing rows (panel type
-      // "Custom"); each selection is a panel_pricing_id.
-      return calcCustomTotalWallPrice(wallSelections, locs, panelPricing);
+      return Object.values(customWallRows).reduce((sum, row) => sum + Number(row.price ?? 0), 0);
     }
+    const locs = panelLocations.filter((l) => l.feature_id === panelFeature.feature_id);
     const opts = panelOptions.filter((o) => o.feature_id === panelFeature.feature_id);
     return calcTotalPanelPrice(wallSelections, locs, opts, width, length);
-  }, [panelFeature, wallMode, wallPanelPrices, panelLocations, panelOptions, panelPricing, wallSelections, width, length]);
+  }, [panelFeature, wallMode, wallPanelPrices, panelLocations, panelOptions, customWallRows, wallSelections, width, length]);
 
   const addOnTotal = useMemo(() => {
     return Object.values(addOnItems).reduce((sum, item) => sum + (item?.price ?? 0), 0);
   }, [addOnItems]);
 
   const doorWindowTotal = useMemo(() => {
-    let total = Object.values(doorWindowSelections).flat().reduce((sum, item) => sum + (Number(item.price) || 0), 0);
+    // Each item's price, plus the Easy Roller opener on roll-ups that have it.
+    const itemPrice = (item) => (Number(item?.price) || 0) + (hasRollupOpener(item) ? easyOpenerPrice : 0) + rollupSealPriceOf(item);
+    let total = Object.values(doorWindowSelections).flat().reduce((sum, item) => sum + itemPrice(item), 0);
     if (storageConfig) {
       for (const items of Object.values(storageOpenings)) {
-        for (const item of items) total += (Number(item.price) || 0);
+        for (const item of items) total += itemPrice(item);
       }
     }
     // Lean-to openings
     for (const lt of leantos) {
       if (lt.openings) {
         for (const items of Object.values(lt.openings)) {
-          for (const item of items) total += (Number(item.price) || 0);
+          for (const item of items) total += itemPrice(item);
         }
       }
     }
     return total;
-  }, [doorWindowSelections, leantos, storageOpenings, storageConfig]);
+  }, [doorWindowSelections, leantos, storageOpenings, storageConfig, easyOpenerPrice, rollupSealPriceOf]);
+
+  // Any roll-up door on the main walls, Center Storage or a lean-to.
+  const hasRollupDoor = useMemo(() => {
+    const lists = [
+      ...Object.values(doorWindowSelections),
+      ...(storageConfig ? Object.values(storageOpenings) : []),
+      ...leantos.flatMap((lt) => Object.values(lt.openings ?? {})),
+    ];
+    return lists.flat().some((item) => item && resolveOpeningType(item) === "rollup_door");
+  }, [doorWindowSelections, storageOpenings, storageConfig, leantos]);
+  const rollupColorGroup = useMemo(() => colorGroups.find(isRollupColorGroup) ?? null, [colorGroups]);
+  // Chosen roll-up door color; null without a roll-up door or a choice.
+  const rollupDoorColor = useMemo(() => {
+    if (!hasRollupDoor || !rollupColorGroup) return null;
+    const groupId = rollupColorGroup.color_group_id;
+    return resolveSelectedColorOption(colorOptions, groupId, colorSelections[groupId]);
+  }, [hasRollupDoor, rollupColorGroup, colorOptions, colorSelections]);
 
   const colorUpchargeTotal = useMemo(() => {
     let total = 0;
     for (const [groupId, optionId] of Object.entries(colorSelections)) {
+      // The roll-up door color costs nothing while there is no roll-up door.
+      if (!hasRollupDoor && String(rollupColorGroup?.color_group_id) === groupId) continue;
       const opt = colorOptions.find((o) => o.color_option_id === optionId);
       if (opt) total += Number(opt.upcharge);
     }
     return total;
-  }, [colorSelections, colorOptions]);
+  }, [colorSelections, colorOptions, hasRollupDoor, rollupColorGroup]);
+
+  // ─── LEAN-TO CORNER WRAPS ─────────────────────────────────
+  // "Standard Roofline" wrap: the lean-to carries on around the corner over
+  // the neighboring lean-to's width. It is priced as one longer lean-to
+  // (12x25 + 12 → 12x37) plus a Wraparound Corner fee per corner. Only corners
+  // where that neighboring lean-to exists count.
+  const leantoWrap = useMemo(() => {
+    const bySide = Object.fromEntries(leantos.map((lt) => [lt.side_key, lt]));
+    const out = {};
+    for (const lt of leantos) {
+      const ui = leantoUiOptions[lt.side_key] ?? LT_UI_DEFAULTS;
+      const isSide = lt.side_key === "left" || lt.side_key === "right";
+      const pairs = isSide ? [["wrapFront", "front"], ["wrapBack", "back"]] : [["wrapLeft", "left"], ["wrapRight", "right"]];
+      const others = pairs.filter(([key, other]) => ui[key] === "Standard Roofline" && bySide[other]).map(([, other]) => other);
+      out[lt.side_key] = {
+        corners: others.length,
+        extraFt: others.reduce((sum, other) => sum + Number(bySide[other].width_ft || 0), 0),
+      };
+    }
+    return out;
+  }, [leantos, leantoUiOptions]);
+  // Length a lean-to is priced at: its own plus any wrapped corners.
+  const wrapLengthFt = (lt) => (lt.length_ft ?? lt.width_ft) + (leantoWrap[lt.side_key]?.extraFt ?? 0);
+
+  // Wraparound Corner fee (per wrapped corner) from the DB, by region.
+  const anyWrap = Object.values(leantoWrap).some((x) => x.corners > 0);
+  const [wrapCornerFee, setWrapCornerFee] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
+    if (!selectedRegion || !anyWrap) {
+      setWrapCornerFee(0);
+      return;
+    }
+    lookupWrapCornerFee({ regionId: selectedRegion.region_id })
+      .then((result) => { if (!cancelled) setWrapCornerFee(Number(result?.price ?? 0)); })
+      .catch(() => { if (!cancelled) setWrapCornerFee(0); });
+    return () => { cancelled = true; };
+  }, [anyWrap, selectedRegion, data]);
+  // side_key → corner fee total for that lean-to.
+  const leantoWrapFees = useMemo(() => Object.fromEntries(
+    Object.entries(leantoWrap).filter(([, x]) => x.corners > 0).map(([side, x]) => [side, x.corners * wrapCornerFee])
+  ), [leantoWrap, wrapCornerFee]);
 
   // ─── LEAN-TO CONNECTION FEES ("Connection Fee" feature) ──
   // Per-lean-to connection fee looked up from metal_s_feature_option ("Connection
@@ -1901,7 +2197,7 @@ export default function ConfiguratorView({ data }) {
       const entries = await Promise.all(leantos.map(async (lt) => {
         try {
           const result = await lookupConnectionFee({
-            length: lt.length_ft ?? lt.width_ft,
+            length: wrapLengthFt(lt),
             regionId: selectedRegion.region_id,
           });
           return [lt.side_key, Number(result?.price ?? 0)];
@@ -1912,7 +2208,8 @@ export default function ConfiguratorView({ data }) {
       if (!cancelled) setLeantoConnectionFees(Object.fromEntries(entries));
     })();
     return () => { cancelled = true; };
-  }, [leantos, selectedRegion]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [leantos, leantoWrap, selectedRegion, data]);
 
   // ─── LEAN-TO ROOF STYLE PRICES (Roof Style matrix) ────────
   // Per-lean-to "A-Frame Vertical/Horizontal" upcharge looked up from
@@ -1933,7 +2230,7 @@ export default function ConfiguratorView({ data }) {
           const result = await lookupRoofStyleBasePrice({
             roofStyle: ui.roofStyle ?? LT_UI_DEFAULTS.roofStyle,
             width: lt.width_ft,
-            length: lt.length_ft ?? lt.width_ft,
+            length: wrapLengthFt(lt),
             regionId: selectedRegion.region_id,
           });
           return [lt.side_key, Number(result?.base_price ?? 0)];
@@ -1944,7 +2241,8 @@ export default function ConfiguratorView({ data }) {
       if (!cancelled) setLeantoRoofPrices(Object.fromEntries(entries));
     })();
     return () => { cancelled = true; };
-  }, [leantos, leantoUiOptions, selectedRegion]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [leantos, leantoUiOptions, leantoWrap, selectedRegion, data]);
 
   // ─── LEAN-TO BASE PRICES (Attached Lean To matrix) ────────
   // Per-lean-to base structure price looked up from
@@ -1963,9 +2261,13 @@ export default function ConfiguratorView({ data }) {
         try {
           const result = await lookupLeantoBasePrice({
             width: lt.width_ft,
-            length: lt.length_ft ?? lt.width_ft,
+            length: wrapLengthFt(lt),
             height: lt.height_ft,
             regionId: selectedRegion.region_id,
+            // Row for the lean-to's own roof style; a length between listed
+            // sizes is priced at the next size up (12x18 → 12x20).
+            roofStyle: (leantoUiOptions[lt.side_key] ?? LT_UI_DEFAULTS).roofStyle,
+            roundUpLength: true,
           });
           return [lt.side_key, Number(result?.base_price ?? 0)];
         } catch {
@@ -1975,7 +2277,15 @@ export default function ConfiguratorView({ data }) {
       if (!cancelled) setLeantoBasePrices(Object.fromEntries(entries));
     })();
     return () => { cancelled = true; };
-  }, [leantos, selectedRegion]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [leantos, leantoUiOptions, leantoWrap, selectedRegion, data]);
+
+  // Lean-to "Customize by Wall" panels, priced by the lean-to's size and region.
+  const leantoCustomWalls = useMemo(() => Object.fromEntries(leantos.map((lt) => [
+    lt.side_key,
+    leantoCustomWallItems(lt, { panelPricing, panelPriceRegions, regionId: selectedRegion?.region_id ?? null }),
+  ])), [leantos, panelPricing, panelPriceRegions, selectedRegion]);
+  const leantoCustomWallTotal = Object.values(leantoCustomWalls).flat().reduce((sum, cw) => sum + cw.price, 0);
 
   const leantoTotal = useMemo(() => {
     let total = 0;
@@ -1983,11 +2293,10 @@ export default function ConfiguratorView({ data }) {
       total += Number(leantoBasePrices[lt.side_key] ?? 0);
       const ui = leantoUiOptions[lt.side_key] ?? LT_UI_DEFAULTS;
       if (ui.sideConnection && ui.sideConnection !== "none") total += Number(leantoConnectionFees[lt.side_key] ?? 0);
-      // Customize by Wall panels (flat metal_m_panel_pricing price).
-      for (const cw of leantoCustomWallItems(lt, panelPricing)) total += cw.price;
-    }
-    return total;
-  }, [leantos, leantoBasePrices, leantoUiOptions, leantoConnectionFees, panelPricing]);
+      total += Number(leantoWrapFees[lt.side_key] ?? 0);
+      }
+    return total + leantoCustomWallTotal;
+  }, [leantos, leantoBasePrices, leantoUiOptions, leantoConnectionFees, leantoWrapFees, leantoCustomWallTotal]);
 
   // ─── LEAN-TO PITCH UPCHARGES (metal_s_feature_option multipliers) ──
   // Per-lean-to Roof Pitch upcharge = (W × H × L) × multiplier factor — the
@@ -2082,17 +2391,17 @@ export default function ConfiguratorView({ data }) {
   const subtotal = basePrice + roofStyleBasePrice + roofOverhangUpcharge + roofPitchUpcharge + panelPrice + storageWallTotal + addOnTotal + doorWindowTotal + colorUpchargeTotal + leantoTotal + leantoRoofStyleTotal + leantoPitchTotal + legHeightPrice + gutterTotal + snowLoadUpcharge;
 
   // Region multiplier is already baked into basePrice, roofStyleBasePrice,
-  // legHeightPrice, and the flat wall price (enclosed/gable, region-linked rows).
+  // legHeightPrice, and the wall panel prices (region-linked rows).
   // Only apply the multiplier to the remaining non-base components.
   // Gutter/downspout prices are region-invariant (same in all regions).
   const grandTotal = useMemo(() => {
-    const isFlatWallPricing = wallMode === "enclosed" || wallMode === "gable";
+    const isFlatWallPricing = wallMode === "enclosed" || wallMode === "gable" || wallMode === "custom";
     // Snow load upcharge is built from the region-priced Base + Leg Height,
     // so it is region-scoped too (no extra multiplier).
-    const regionScoped = basePrice + roofStyleBasePrice + roofOverhangUpcharge + roofPitchUpcharge + legHeightPrice + gutterTotal + leantoRoofStyleTotal + leantoPitchTotal + (isFlatWallPricing ? panelPrice : 0) + storageWallTotal + snowLoadUpcharge;
-    const regionAdjusted = (isFlatWallPricing ? 0 : panelPrice) + addOnTotal + doorWindowTotal + colorUpchargeTotal + leantoTotal;
+    const regionScoped = basePrice + roofStyleBasePrice + roofOverhangUpcharge + roofPitchUpcharge + legHeightPrice + gutterTotal + leantoRoofStyleTotal + leantoPitchTotal + (isFlatWallPricing ? panelPrice : 0) + storageWallTotal + snowLoadUpcharge + leantoCustomWallTotal;
+    const regionAdjusted = (isFlatWallPricing ? 0 : panelPrice) + addOnTotal + doorWindowTotal + colorUpchargeTotal + leantoTotal - leantoCustomWallTotal;
     return regionScoped + applyRegionMultiplier(regionAdjusted, selectedRegion);
-  }, [selectedRegion, basePrice, roofStyleBasePrice, roofOverhangUpcharge, roofPitchUpcharge, legHeightPrice, gutterTotal, leantoRoofStyleTotal, leantoPitchTotal, panelPrice, wallMode, addOnTotal, doorWindowTotal, colorUpchargeTotal, leantoTotal, storageWallTotal, snowLoadUpcharge]);
+  }, [selectedRegion, basePrice, roofStyleBasePrice, roofOverhangUpcharge, roofPitchUpcharge, legHeightPrice, gutterTotal, leantoRoofStyleTotal, leantoPitchTotal, panelPrice, wallMode, addOnTotal, doorWindowTotal, colorUpchargeTotal, leantoTotal, leantoCustomWallTotal, storageWallTotal, snowLoadUpcharge]);
 
   const regionAdjustment = grandTotal - subtotal;
 
@@ -2163,9 +2472,6 @@ export default function ConfiguratorView({ data }) {
     setLength(tripleWideLength != null ? tripleWideLength : resolveStyleDefaultDim(selectedStyle?.default_length, lengths, length));
     const newBackHeight = tripleWideHeight != null ? tripleWideHeight : resolveStyleDefaultDim(selectedStyle?.default_height, heights, height);
     setHeight(newBackHeight);
-    // Free Standing Lean To: default the Front (short) eave to Back − 2ft
-    // (the reference 12×20×9×7), snapped to the offered height list.
-    setFrontHeight(snapFrontHeight(Math.max(4, newBackHeight - 2), newBackHeight));
     // Triple Wide: default the roofing/pitch/overhang controls to the garage
     // reference (Vertical, 3/12, 6") using the style profile defaults.
     if (isTripleWideStyle) {
@@ -2175,8 +2481,14 @@ export default function ConfiguratorView({ data }) {
       setRoofOverhang(twStructure.roofOverhang ?? DEFAULT_ROOF_OVERHANG);
     }
     // Wall mode from DB has_walls flag (Loafing Shed always starts enclosed)
-    const defaultMode = getDefaultWallMode(selectedStyle);
+    // or the style's own wall design (RV Cover → "custom")
+    const defaultSetup = getStyleDefaultSetup(selectedStyle);
+    const defaultMode = defaultSetup?.walls ? "custom" : getDefaultWallMode(selectedStyle);
     setWallMode(defaultMode);
+    setJTrimAdded(true);
+    if (defaultSetup?.walls) {
+      setWallSelections(resolveDefaultWallSelections({ walls: defaultSetup.walls, panelLocations, panelPricing, panelTypes }));
+    }
     // Step Down Barn: default the center front to gable-only for the new style
     setFrontGableDefault(resolveStyleKey(selectedStyle) === "step_down_barn");
     // Loafing Shed: reset roof extension selection when changing styles
@@ -2198,22 +2510,24 @@ export default function ConfiguratorView({ data }) {
     // Reset all other configuration options to their defaults
     setSidingOptionId(null);
     // Seed doors/windows from the new style's defaultSetup openings (e.g.
-    // Garage: front 10×10 roll-up + left prehung door and window);
+    // Garage: front 10×10 roll-up + right prehung door and window);
     // styles without a defaultSetup get empty walls.
-    setDoorWindowSelections(resolveDefaultOpenings(doorWindowItems, getStyleProfile(resolveStyleKey(selectedStyle)).defaultSetup?.openings));
+    setDoorWindowSelections(resolveDefaultOpenings(doorWindowItems, defaultSetup?.openings));
+    setOpenColorCategory({});
     setColorSelections(resolveDefaultColorSelections(
       colorGroups,
       colorOptions,
-      getStyleProfile(resolveStyleKey(selectedStyle)).defaultSetup?.colors
+      defaultSetup?.colors
     ));
     setLeantos([]);
     setLeantoUiOptions({});
     setCollapsedLeantos({});
-    setStorageAdded(false);
-    setStorageLocation("none");
+    const newStorage = buildDefaultStorage(selectedStyle, doorWindowItems);
+    setStorageAdded(newStorage.added);
+    setStorageLocation(newStorage.location);
     setStorageCollapsed(false);
-    setStorageDepth(9);
-    setStorageOpenings({ inner: [] });
+    setStorageDepth(newStorage.depthFt);
+    setStorageOpenings(newStorage.openings);
     setActiveSection("center");
     setActiveWall("right");
     setEditingItemIdx(null);
@@ -2385,10 +2699,14 @@ export default function ConfiguratorView({ data }) {
   }, [showInsulationAreas, insulationSections, insulationAreas, insulationName]);
 
   const estimate = useMemo(() => buildEstimate({
+    rollupOpenerPrice: easyOpenerPrice,
+    rollupSealPriceOf,
     selectedStyle,
     width,
     length,
     height,
+    // Mono-slope low side (Free Standing Lean To / Loafing Shed) → "9'x7'".
+    lowSideHeight: isFreeStandingLeanto ? effFrontHeight : loafingLowEave,
     legHeightPrice,
     basePrice,
     roofStyleBasePrice,
@@ -2397,7 +2715,8 @@ export default function ConfiguratorView({ data }) {
     panelFeature,
     panelLocations,
     panelOptions,
-    panelPricing,
+    customWallRows,
+    leantoCustomWalls,
     panelTypes,
     wallMode,
     wallPanelPrices,
@@ -2408,6 +2727,7 @@ export default function ConfiguratorView({ data }) {
     colorGroups,
     colorOptions,
     colorSelections,
+    rollupDoorColor,
     addOnItems,
     features,
     doorWindowSelections,
@@ -2420,6 +2740,8 @@ export default function ConfiguratorView({ data }) {
     leantoRoofPrices,
     leantoPitchPrices,
     leantoConnectionFees,
+    leantoWrap,
+    leantoWrapFees,
     selectedStyleId,
     selectedRegion,
     zipCode,
@@ -2453,7 +2775,7 @@ export default function ConfiguratorView({ data }) {
     panelUpgradeScope: showPanelUpgradeScope ? panelUpgradeScope : null,
     // Insulation areas (no price) — listed under the Insulation Material row.
     insulationAreaRows,
-  }), [selectedStyle, width, length, height, legHeightPrice, basePrice, roofStyleBasePrice, wallSelections, panelFeature, panelLocations, panelOptions, panelPricing, panelTypes, wallMode, wallPanelPrices, storageWallPrices, jTrimSelection, colorGroups, colorOptions, colorSelections, addOnItems, features, doorWindowSelections, storageOpenings, storageConfig, doorWindowItems, leantos, leantoBasePrices, leantoStyles, leantoUiOptions, leantoRoofPrices, leantoPitchPrices, leantoConnectionFees, selectedStyleId, selectedRegion, zipCode, zipCity, zipStateCode, subtotal, grandTotal, regionAdjustment, effectiveTaxRate, computedDepositAmount, computedDealerDiscount, customAdjustmentCalc, roofing, roofOverhang, roofOverhangUpcharge, roofPitch, roofPitchUpcharge, effectiveGutterPricing, rainGuttersSelection, guttersSelection, uiDownspoutCount, walls3d, snowLoadUpcharge, snowLoadRate, snowLoad, showPanelUpgradeScope, panelUpgradeScope, insulationAreaRows]);
+  }), [selectedStyle, width, length, height, legHeightPrice, basePrice, roofStyleBasePrice, wallSelections, panelFeature, panelLocations, panelOptions, customWallRows, leantoCustomWalls, panelTypes, wallMode, wallPanelPrices, storageWallPrices, jTrimSelection, colorGroups, colorOptions, colorSelections, addOnItems, features, doorWindowSelections, storageOpenings, storageConfig, doorWindowItems, leantos, leantoBasePrices, leantoStyles, leantoUiOptions, leantoRoofPrices, leantoPitchPrices, leantoConnectionFees, leantoWrap, leantoWrapFees, selectedStyleId, selectedRegion, zipCode, zipCity, zipStateCode, subtotal, grandTotal, regionAdjustment, effectiveTaxRate, computedDepositAmount, computedDealerDiscount, customAdjustmentCalc, roofing, roofOverhang, roofOverhangUpcharge, roofPitch, roofPitchUpcharge, effectiveGutterPricing, rainGuttersSelection, guttersSelection, uiDownspoutCount, walls3d, snowLoadUpcharge, snowLoadRate, snowLoad, showPanelUpgradeScope, panelUpgradeScope, insulationAreaRows, isFreeStandingLeanto, effFrontHeight, loafingLowEave, rollupDoorColor, easyOpenerPrice, rollupSealPriceOf]);
 
   // ─── WALL PANEL INIT ─────────────────────────────────────
   const [wallSelectionsInited, setWallSelectionsInited] = useState(false);
@@ -2472,7 +2794,10 @@ export default function ConfiguratorView({ data }) {
       );
       if (opt) initial[loc.location_id] = opt.option_id;
     }
-    setWallSelections(initial);
+    const setupWalls = getStyleDefaultSetup(selectedStyle)?.walls;
+    setWallSelections(setupWalls
+      ? resolveDefaultWallSelections({ walls: setupWalls, panelLocations, panelPricing, panelTypes })
+      : initial);
   }
 
   // ─── ADD-ON HANDLER ──────────────────────────────────────
@@ -2484,6 +2809,27 @@ export default function ConfiguratorView({ data }) {
       return next;
     });
   }, []);
+
+  // After a price reload, give chosen add-ons their option's new price. Items
+  // with a unitPrice (brackets, anchors, bows, foam) are handled below.
+  const pricedOptionsRef = useRef(options);
+  useEffect(() => {
+    const before = pricedOptionsRef.current;
+    if (before === options) return;
+    pricedOptionsRef.current = options;
+    setAddOnItems((prev) => {
+      let changed = false;
+      const next = Object.fromEntries(Object.entries(prev).map(([key, item]) => {
+        if (!item || item.unitPrice != null) return [key, item];
+        const old = before.find((o) => o.feature_id === item.featureId && o.name === item.description && Number(o.price ?? 0) === Number(item.price));
+        const now = old ? options.find((o) => o.option_id === old.option_id) : null;
+        if (!now || Number(now.price ?? 0) === Number(item.price)) return [key, item];
+        changed = true;
+        return [key, { ...item, price: Number(now.price ?? 0) }];
+      }));
+      return changed ? next : prev;
+    });
+  }, [options]);
 
   // Brackets / Anchors: when the delivery region (or, for Anchors, the
   // installation surface) changes, re-price checked items from the resolved
@@ -2690,10 +3036,34 @@ export default function ConfiguratorView({ data }) {
     setSidingOptionId(optId);
     if (!sidingFeature) return;
     if (!optId) { updateAddOn(sidingFeature.feature_id, null); return; }
-    const opt = sidingOptions.find((o) => o.option_id === optId);
+    const opt = sidingOptionsAll.find((o) => o.option_id === optId);
     if (!opt) { updateAddOn(sidingFeature.feature_id, null); return; }
     updateAddOn(sidingFeature.feature_id, { featureId: sidingFeature.feature_id, featureName: sidingFeature.name, description: opt.name, price: Number(opt.price) });
-  }, [sidingFeature, sidingOptions, updateAddOn]);
+  }, [sidingFeature, sidingOptionsAll, updateAddOn]);
+
+  // ─── SIDE WALL SIDING PANELS (Materials, top) ─────────────
+  // Shown only when a center wall is Enclosed. Commercial offers Vertical
+  // only; every other style lists Horizontal first and defaults to it.
+  const anyWallEnclosed = useMemo(
+    () => Object.values(walls3d ?? {}).some((v) => v === true || v === "enclosed"),
+    [walls3d]
+  );
+  const sidingChoices = useMemo(() => {
+    const isVert = (o) => String(o.name ?? "").toLowerCase().includes("vertical");
+    if (isCommercialStyle) return sidingOptionsAll.filter(isVert);
+    return [...sidingOptionsAll].sort((a, b) => Number(isVert(a)) - Number(isVert(b)));
+  }, [sidingOptionsAll, isCommercialStyle]);
+  useEffect(() => {
+    if (!anyWallEnclosed) {
+      // Hidden → no siding charge.
+      if (sidingOptionId != null) changeSidingOption(null);
+      return;
+    }
+    if (sidingChoices.some((o) => o.option_id === sidingOptionId)) return;
+    const want = isCommercialStyle ? "vertical" : "horizontal";
+    const def = sidingChoices.find((o) => String(o.name ?? "").toLowerCase().includes(want)) ?? sidingChoices[0];
+    if (def) changeSidingOption(def.option_id);
+  }, [anyWallEnclosed, sidingChoices, sidingOptionId, isCommercialStyle, changeSidingOption]);
 
   // ─── DOOR/WINDOW ADD/REMOVE (section-aware + constraints) ──
   // 3D drag/selection plumbing: posFt = feet from the wall's center along the
@@ -2704,21 +3074,23 @@ export default function ConfiguratorView({ data }) {
     // Center Storage openings live in their own bucket (storageOpenings) keyed
     // by the storage wall — route those keys there; anything else is a
     // center-section wall (left/right/front/back) in doorWindowSelections.
-    if (STORAGE_WALL_KEYS.has(wall)) {
-      setStorageOpenings((prev) => {
-        const next = applyOpeningMove(prev[wall], idx, posFt, sillFt);
-        return next ? { ...prev, [wall]: next } : prev;
-      });
-      return;
-    }
-    setDoorWindowSelections((prev) => {
-      const next = applyOpeningMove(prev[wall], idx, posFt, sillFt);
+    const isStorage = STORAGE_WALL_KEYS.has(wall);
+    const wallLenFt = getWallWidthFt(wall, isStorage ? "storage" : "center", width, length, [], storageConfig);
+    const setOpenings = isStorage ? setStorageOpenings : setDoorWindowSelections;
+    setOpenings((prev) => {
+      const next = applyOpeningMove(prev[wall], idx, posFt, sillFt, wallLenFt);
       return next ? { ...prev, [wall]: next } : prev;
     });
-  }, []);
+  }, [width, length, storageConfig]);
 
   const handleSelectOpening = useCallback((wall, idx) => {
-    setSelectedOpening(wall == null || idx == null ? null : { wall, idx });
+    if (wall == null || idx == null) {
+      setSelectedOpening(null);
+      return;
+    }
+    // Leave any focused panel field so the keyboard controls the 3D item.
+    document.activeElement?.blur?.();
+    setSelectedOpening({ section: STORAGE_WALL_KEYS.has(wall) ? "storage" : "center", wall, idx });
   }, []);
 
   const addItemToWall = (item) => {
@@ -2769,34 +3141,40 @@ export default function ConfiguratorView({ data }) {
     }
   };
 
-  const removeItemFromWall = (removeIdx) => {
+  const removeItemFromWall = (removeIdx, section = activeSection, wall = activeWall) => {
+    setCustomFrameout(null);
+    setEditingItemIdx(null);
     setSelectedOpening(null);
-    if (activeSection === "storage") {
+    if (section === "storage") {
       setStorageOpenings((prev) => {
-        const list = [...(prev[activeWall] || [])];
+        const list = [...(prev[wall] || [])];
         list.splice(removeIdx, 1);
-        return { ...prev, [activeWall]: list };
+        return { ...prev, [wall]: list };
       });
       return;
     }
-    if (activeSection === "center") {
+    if (section === "center") {
       setDoorWindowSelections((prev) => {
-        const list = [...(prev[activeWall] || [])];
+        const list = [...(prev[wall] || [])];
         list.splice(removeIdx, 1);
-        return { ...prev, [activeWall]: list };
+        return { ...prev, [wall]: list };
       });
     } else {
-      const ltIdx = leantos.findIndex((lt) => lt.side_key === activeSection);
+      const ltIdx = leantos.findIndex((lt) => lt.side_key === section);
       if (ltIdx < 0) return;
       setLeantos((prev) => prev.map((entry, i) => {
         if (i !== ltIdx) return entry;
         const openings = entry.openings || { outer: [], left_end: [], right_end: [] };
-        const list = [...(openings[activeWall] || [])];
+        const list = [...(openings[wall] || [])];
         list.splice(removeIdx, 1);
-        return { ...entry, openings: { ...openings, [activeWall]: list } };
+        return { ...entry, openings: { ...openings, [wall]: list } };
       }));
     }
   };
+
+  // Delete key in the 3D view (main building and Center Storage openings).
+  const handleDeleteOpening = (wall, idx) =>
+    removeItemFromWall(idx, STORAGE_WALL_KEYS.has(wall) ? "storage" : "center", wall);
 
   // Items on current wall
   const currentWallItems = useMemo(() => {
@@ -2824,9 +3202,9 @@ export default function ConfiguratorView({ data }) {
         const list = [...(prev[activeWall] || [])];
         list[replaceIdx] = {
           item_id: newItem.item_id, name: newItem.name, price: newItem.price, item_type: newItem.item_type,
-          posFt: list[replaceIdx]?.posFt, sillFt: list[replaceIdx]?.sillFt,
+          posFt: list[replaceIdx]?.posFt, sillFt: list[replaceIdx]?.sillFt, swing: list[replaceIdx]?.swing, corners: list[replaceIdx]?.corners, seal: list[replaceIdx]?.seal, opener: list[replaceIdx]?.opener,
         };
-        return { ...prev, [activeWall]: list };
+        return { ...prev, [activeWall]: spreadIfOverlapping(list, wallW) };
       });
       return;
     }
@@ -2834,8 +3212,8 @@ export default function ConfiguratorView({ data }) {
     if (activeSection === "center") {
       setDoorWindowSelections((prev) => {
         const list = [...(prev[activeWall] || [])];
-        list[replaceIdx] = { item_id: newItem.item_id, name: newItem.name, price: newItem.price, item_type: newItem.item_type, posFt: list[replaceIdx]?.posFt, sillFt: list[replaceIdx]?.sillFt };
-        return { ...prev, [activeWall]: list };
+        list[replaceIdx] = { item_id: newItem.item_id, name: newItem.name, price: newItem.price, item_type: newItem.item_type, posFt: list[replaceIdx]?.posFt, sillFt: list[replaceIdx]?.sillFt, swing: list[replaceIdx]?.swing, corners: list[replaceIdx]?.corners, seal: list[replaceIdx]?.seal, opener: list[replaceIdx]?.opener };
+        return { ...prev, [activeWall]: spreadIfOverlapping(list, wallW) };
       });
     } else {
       const ltIdx = leantos.findIndex((lt) => lt.side_key === activeSection);
@@ -2844,10 +3222,111 @@ export default function ConfiguratorView({ data }) {
         if (i !== ltIdx) return entry;
         const openings = entry.openings || { outer: [], left_end: [], right_end: [] };
         const list = [...(openings[activeWall] || [])];
-        list[replaceIdx] = { item_id: newItem.item_id, name: newItem.name, price: newItem.price, item_type: newItem.item_type };
+        list[replaceIdx] = { item_id: newItem.item_id, name: newItem.name, price: newItem.price, item_type: newItem.item_type, swing: list[replaceIdx]?.swing, corners: list[replaceIdx]?.corners, seal: list[replaceIdx]?.seal, opener: list[replaceIdx]?.opener };
         return { ...entry, openings: { ...openings, [activeWall]: list } };
       }));
     }
+  };
+
+  // Item options on the current wall (stored on the entry): Door Swing
+  // (`swing`) and Roll-up Corners (`corners`).
+  const setItemSwing = (idx, swing) => setItemOptions(idx, { swing });
+  const setItemOptions = (idx, changes) => {
+    const patch = (list) => (list ?? []).map((entry, i) => (i === idx ? { ...entry, ...changes } : entry));
+    if (activeSection === "storage") {
+      setStorageOpenings((prev) => ({ ...prev, [activeWall]: patch(prev[activeWall]) }));
+    } else if (activeSection === "center") {
+      setDoorWindowSelections((prev) => ({ ...prev, [activeWall]: patch(prev[activeWall]) }));
+    } else {
+      setLeantos((prev) => prev.map((entry) => {
+        if (entry.side_key !== activeSection) return entry;
+        const openings = entry.openings || { outer: [], left_end: [], right_end: [] };
+        return { ...entry, openings: { ...openings, [activeWall]: patch(openings[activeWall]) } };
+      }));
+    }
+  };
+
+  // ─── CUSTOM FRAMEOUT ─────────────────────────────────────
+  const customFrameoutRows = useMemo(() => {
+    const feature = features.find((f) => String(f.name ?? "").trim().toLowerCase() === "custom frameout");
+    return feature ? options.filter((o) => o.feature_id === feature.feature_id) : [];
+  }, [features, options]);
+  const customFrameoutPrice = useCallback((section, wall, w, h) => lookupCustomFrameoutPrice({
+    rows: customFrameoutRows,
+    regionId: selectedRegion?.region_id,
+    buildingWidth: width,
+    isEndWall: isEndWall(section, wall, storageConfig),
+    width: w,
+    height: h,
+  }), [customFrameoutRows, selectedRegion, width, storageConfig]);
+
+  // Reprice placed custom frameouts when the building width or region changes.
+  useEffect(() => {
+    const reprice = (section, walls) => {
+      let changed = false;
+      const next = Object.fromEntries(Object.entries(walls ?? {}).map(([wall, list]) => [wall, (list ?? []).map((item) => {
+        if (!isCustomFrameout(item)) {
+          // Window / standard frameout: take this region's row with the same
+          // name. Not offered here → keep it as is (the list shows a note).
+          const type = resolveOpeningType(item);
+          if (type !== "window" && type !== "frameout") {
+            // Doors and vents: same row, latest price.
+            const same = doorWindowItems.find((i) => i.item_id === item.item_id);
+            if (!same || same.price === item.price) return item;
+            changed = true;
+            return { ...item, price: same.price };
+          }
+          const nameKey = String(item.name ?? "").trim().toLowerCase();
+          const match = doorWindowItems.find((i) =>
+            resolveOpeningType(i) === type && String(i.name ?? "").trim().toLowerCase() === nameKey);
+          if (!match || (match.item_id === item.item_id && match.price === item.price)) return item;
+          changed = true;
+          return { ...item, item_id: match.item_id, price: match.price };
+        }
+        const dims = parseItemDimensions(item.name);
+        const price = customFrameoutPrice(section, wall, dims.widthFt, dims.heightFt);
+        if (price == null || price === item.price) return item;
+        changed = true;
+        return { ...item, price };
+      })]));
+      return changed ? next : walls;
+    };
+    setDoorWindowSelections((prev) => reprice("center", prev));
+    setStorageOpenings((prev) => reprice("storage", prev));
+    setLeantos((prev) => {
+      const next = prev.map((lt) => {
+        const openings = reprice(lt.side_key, lt.openings);
+        return openings === lt.openings ? lt : { ...lt, openings };
+      });
+      return next.some((lt, i) => lt !== prev[i]) ? next : prev;
+    });
+  }, [customFrameoutPrice, doorWindowItems]);
+
+  // Sizes offered in the panel: whole feet that fit this wall and have a price.
+  const frameoutPanel = (() => {
+    if (!customFrameout) return null;
+    const editIdx = isCustomFrameout(currentWallItems[customFrameout.idx]) ? customFrameout.idx : null;
+    const others = currentWallItems.filter((_, i) => i !== editIdx);
+    const wallW = getWallWidthFt(activeWall, activeSection, width, length, leantos, storageConfig);
+    const wallH = getWallHeightFt(activeSection, height, leantos, activeWall);
+    const feet = (max) => Array.from({ length: Math.max(0, Math.floor(max)) }, (_, i) => i + 1);
+    const heightsFor = (w) => feet(wallH - HEIGHT_CLEARANCE_FT)
+      .filter((h) => customFrameoutPrice(activeSection, activeWall, w, h) != null);
+    const widths = feet(wallW).filter((w) =>
+      validateItemForWall({ name: customFrameoutName(w, 1) }, others, wallW, wallH).ok && heightsFor(w).length > 0);
+    if (widths.length === 0) return { widths, heights: [] };
+    const w = widths.includes(customFrameout.width) ? customFrameout.width : widths[0];
+    const heights = heightsFor(w);
+    const h = heights.includes(customFrameout.height) ? customFrameout.height : heights[0];
+    return { editIdx, widths, heights, w, h, price: customFrameoutPrice(activeSection, activeWall, w, h) };
+  })();
+
+  const saveCustomFrameout = () => {
+    const { editIdx, w, h, price } = frameoutPanel;
+    const item = { item_id: `custom-frameout:${w}x${h}`, name: customFrameoutName(w, h), price, item_type: "frameout" };
+    if (editIdx == null) addItemToWall(item);
+    else replaceItemOnWall(editIdx, item);
+    setCustomFrameout(null);
   };
 
   const duplicateItemOnWall = (dupIdx) => {
@@ -2885,7 +3364,7 @@ export default function ConfiguratorView({ data }) {
   const defaultRoofPitch = selectedStyle?.default_roof_pitch ?? 0.25;
 
   const sidingDirection = useMemo(() => {
-    const opt = sidingOptions.find((o) => o.option_id === sidingOptionId);
+    const opt = sidingOptionsAll.find((o) => o.option_id === sidingOptionId);
     if (!opt) {
       // No Siding Panel choice → the style profile's default siding
       // (defaultSetup.siding, e.g. Commercial "Vertical"); else horizontal.
@@ -2893,7 +3372,7 @@ export default function ConfiguratorView({ data }) {
       return def.includes("vertical") ? "vertical" : "horizontal";
     }
     return opt?.name?.toLowerCase().includes("vertical") ? "vertical" : "horizontal";
-  }, [sidingOptions, sidingOptionId, selectedStyle]);
+  }, [sidingOptionsAll, sidingOptionId, selectedStyle]);
 
   // Roof pitch label ("4/12", "4:12", or "4") → rise/run ratio for the renderer.
   const roofPitchRatio = useMemo(() => {
@@ -2922,7 +3401,8 @@ export default function ConfiguratorView({ data }) {
       const maxW = isSide ? width : length;
       const maxH = height;
       const maxLen = isSide ? length : width;
-      const clampedWidth = lt.width_ft >= maxW ? Math.max(1, maxW - 1) : lt.width_ft;
+      const tooWide = lt.width_ft > maxW || (lt.width_ft === maxW && !straightRoof);
+      const clampedWidth = tooWide ? Math.max(1, maxW - 1) : lt.width_ft;
       const clampedHeight = lt.height_ft >= maxH ? Math.max(1, maxH - 1) : lt.height_ft;
       const clampedLen = lt.length_ft > maxLen ? maxLen : lt.length_ft;
       if (clampedWidth !== lt.width_ft || clampedHeight !== lt.height_ft || clampedLen !== lt.length_ft) {
@@ -2930,7 +3410,39 @@ export default function ConfiguratorView({ data }) {
       }
       return lt;
     });
-  }, [leantos, width, length, height]);
+  }, [leantos, width, length, height, straightRoof]);
+
+  // Outer eave height (ft) when one straight roof covers the center and both
+  // side lean-tos; null = draw the lean-tos with their own roofs. Needs two
+  // full-length lean-tos of equal width, with the center's pitch and roofing.
+  // A leg listed in whole feet may sit under 1' below the roof line.
+  const straightEaveFt = useMemo(() => {
+    if (!straightRoof || !roofPitchRatio) return null;
+    const left = clampedLeantos.find((lt) => lt.side_key === "left");
+    const right = clampedLeantos.find((lt) => lt.side_key === "right");
+    if (!left || !right || left.width_ft !== right.width_ft) return null;
+    const eave = height - roofPitchRatio * left.width_ft;
+    const inLine = [left, right].every((lt) => {
+      const ui = leantoUiOptions[lt.side_key] ?? {};
+      const gap = eave - lt.height_ft;
+      return (lt.length_ft ?? length) >= length && gap > -0.01 && gap < 1
+        && normalizePitchName(ui.roofPitch) === normalizePitchName(roofPitch)
+        && (ui.roofStyle === "Horizontal") === (roofing === "Horizontal");
+    });
+    return inLine ? eave : null;
+  }, [straightRoof, roofPitchRatio, clampedLeantos, height, length, leantoUiOptions, roofPitch, roofing]);
+
+  // Size shown in the title. Straight roof: overall width and both leg
+  // heights, e.g. 36×20×10/7. Otherwise width×length×height (+ low side).
+  // Wraparound Lean-Tos (titleWithLeans) shows it the same way: 30×25×12/8.
+  const titleSize = (() => {
+    const sides = clampedLeantos.filter((lt) => lt.side_key === "left" || lt.side_key === "right");
+    if (straightEaveFt != null || (getStyleDefaultSetup(selectedStyle)?.titleWithLeans && sides.length)) {
+      const totalW = width + sides.reduce((sum, lt) => sum + (lt.width_ft || 0), 0);
+      return `${totalW}×${length}×${height}/${sides[0]?.height_ft ?? ""}`;
+    }
+    return `${width}×${length}×${height}${isFreeStandingLeanto ? `×${effFrontHeight}` : loafingLowEave != null ? `×${loafingLowEave}` : ""}`;
+  })();
 
   // ─── LEAN-TO HEIGHT FOLLOWS CENTER LEG HEIGHT ─────────────
   // When the center section's leg height is adjusted, every lean-to's leg
@@ -3004,8 +3516,12 @@ export default function ConfiguratorView({ data }) {
   // ─── ITEM TYPES from DB ──────────────────────────────────
   const itemTypes = useMemo(() => {
     if (!doorWindowItems || doorWindowItems.length === 0) return [];
-    return [...new Set(doorWindowItems.map((i) => resolveOpeningType(i)))];
-  }, [doorWindowItems]);
+    // Anchors and brackets share this table but are added in the Materials tab.
+    const materialIds = [bracketFeature?.feature_id, anchorFeature?.feature_id].filter((id) => id != null);
+    const wallItems = doorWindowItems.filter((i) =>
+      !materialIds.includes(i.feature_id) && !/anchor|bracket|backet/.test(resolveOpeningType(i)));
+    return [...new Set(wallItems.map((i) => resolveOpeningType(i)))];
+  }, [doorWindowItems, bracketFeature, anchorFeature]);
 
   // ─── ADD LEAN-TO HELPER ──────────────────────────────────
   // Build a default lean-to object for a side. Width/Height snap to the
@@ -3014,10 +3530,13 @@ export default function ConfiguratorView({ data }) {
   // hint, the leg height defaults to the center section's leg height minus
   // 4 ft (snapped to the closest listed option at or below it).
   const makeDefaultLeanto = (sideKey, sizeHint = null) => {
-    const defaultStyle = availableLeantoStyles[0];
+    // A hint may name the lean-to style by render_key (e.g. "open"), so the
+    // style can be renamed in Master Data without breaking the default.
+    const defaultStyle = (sizeHint?.styleKey && availableLeantoStyles.find((s) => s.render_key === sizeHint.styleKey))
+      ?? availableLeantoStyles[0];
     if (!defaultStyle) return null;
     const isSideNew = sideKey === "left" || sideKey === "right";
-    const ltWidths = getLeantoWidths().filter((v) => v < (isSideNew ? width : length));
+    const ltWidths = getLeantoWidths().filter((v) => leantoWidthFits(v, isSideNew ? width : length));
     const ltHeights = getLeantoHeights().filter((v) => v < height);
     const maxLen = isSideNew ? length : width;
     const ltLengths = getLeantoLengths().filter((v) => v <= maxLen);
@@ -3059,9 +3578,11 @@ export default function ConfiguratorView({ data }) {
   // drop only the auto-added ones (autoStepDown) when switching away.
   useEffect(() => {
     const stepSpec = getStyleProfile(resolveStyleKey(selectedStyle)).rendering.stepDown;
-    if (stepSpec?.defaultLeantos) {
+    // Straight Roof Barn lists its lean-tos in its default design.
+    const defaultLeantos = getStyleDefaultSetup(selectedStyle)?.leantos ?? stepSpec?.defaultLeantos;
+    if (defaultLeantos) {
       const used = new Set(leantos.map((x) => x.side_key));
-      const adds = stepSpec.defaultLeantos
+      const adds = defaultLeantos
         .filter((d) => !used.has(d.side_key))
         .map((d) => {
           const lt = makeDefaultLeanto(d.side_key, d);
@@ -3078,7 +3599,8 @@ export default function ConfiguratorView({ data }) {
         setLeantos((prev) => [...prev, ...adds]);
         setLeantoUiOptions((prev) => {
           const next = { ...prev };
-          for (const lt of adds) next[lt.side_key] = { ...LT_UI_DEFAULTS };
+          // A design may set starting card choices (Wraparound: wrap the back corner).
+          for (const lt of adds) next[lt.side_key] = { ...LT_UI_DEFAULTS, ...(defaultLeantos.find((d) => d.side_key === lt.side_key)?.ui ?? {}) };
           return next;
         });
       }
@@ -3087,6 +3609,32 @@ export default function ConfiguratorView({ data }) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedStyleId]);
+
+  // ─── STRAIGHT ROOF BARN — lean-tos follow the center roof ──
+  // Same pitch and roofing as the center, and the highest listed leg height
+  // that fits under the roof line. Runs again when the center's height, pitch
+  // or roofing changes, or when a lean-to is added or changes width.
+  const sideLeantoKey = leantos.map((lt) => `${lt.side_key}:${lt.width_ft}`).join("|");
+  useEffect(() => {
+    const rise = Number(normalizePitchName(roofPitch));
+    if (!straightRoof || !roofPitch || !Number.isFinite(rise)) return;
+    const isSide = (lt) => lt.side_key === "left" || lt.side_key === "right";
+    setLeantos((prev) => prev.map((lt) => {
+      if (!isSide(lt)) return lt;
+      const eave = height - (rise / 12) * lt.width_ft;
+      const fits = getLeantoHeights().filter((v) => v <= eave + 1e-6);
+      const leg = fits.length ? Math.max(...fits) : Math.max(1, Math.floor(eave));
+      return leg === lt.height_ft ? lt : { ...lt, height_ft: leg };
+    }));
+    setLeantoUiOptions((prev) => {
+      const next = { ...prev };
+      for (const lt of leantos.filter(isSide)) {
+        next[lt.side_key] = { ...(prev[lt.side_key] ?? LT_UI_DEFAULTS), roofPitch, roofStyle: roofing === "Horizontal" ? "Horizontal" : "Vertical" };
+      }
+      return next;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [straightRoof, height, roofPitch, roofing, sideLeantoKey]);
 
   const removeLeanTo = (sideKey) => {
     setLeantos((prev) => prev.filter((lt) => lt.side_key !== sideKey));
@@ -3107,9 +3655,11 @@ export default function ConfiguratorView({ data }) {
   // J-Trim section (Sides & Ends tab) — visible with at least one side lean-to
   // (left or right) and no lean-tos on the ends (front/back).
   const leantoSideKeys = new Set(leantos.map((lt) => lt.side_key));
-  const showJTrimSection =
+  // Also visible when a Custom wall has a panel.
+  const showJTrimSection = hasCustomWallPanel || (
     (leantoSideKeys.has("left") || leantoSideKeys.has("right")) &&
-    !leantoSideKeys.has("front") && !leantoSideKeys.has("back");
+    !leantoSideKeys.has("front") && !leantoSideKeys.has("back")
+  );
 
   // ─── RENDER ──────────────────────────────────────────────
   return (
@@ -3127,9 +3677,11 @@ export default function ConfiguratorView({ data }) {
           roofColor={(() => { const grp = colorGroups.find(g => g.render_target === "roof"); if (!grp) return "#C89B68"; const opt = resolveSelectedColorOption(colorOptions, grp.color_group_id, colorSelections[grp.color_group_id]); return opt?.hex_code ?? "#C89B68"; })()}
           wallColor={(() => { const grp = colorGroups.find(g => g.render_target === "wall"); if (!grp) return "#e0e0e0"; const opt = resolveSelectedColorOption(colorOptions, grp.color_group_id, colorSelections[grp.color_group_id]); return opt?.hex_code ?? "#e0e0e0"; })()}
           twoToneColor={(() => { const grp = colorGroups.find(g => g.render_target === "two_tone"); if (!grp) return null; const opt = colorOptions.find(o => o.color_option_id === colorSelections[grp.color_group_id]); if (!opt || opt.name === "None") return null; return opt.hex_code; })()}
+          rollupDoorColor={rollupDoorColor?.hex_code ?? null}
           trimColor={(() => { const grp = colorGroups.find(g => g.render_target === "trim" || g.name?.toLowerCase() === "trim"); if (!grp) return "#C89B68"; const opt = colorOptions.find(o => o.color_option_id === colorSelections[grp.color_group_id]); return opt?.hex_code ?? "#C89B68"; })()}
-          storage={storageConfig} leantos={previewLeantos} openings={doorWindowSelections}
-          onMoveOpening={moveItemOnWall} onSelectOpening={handleSelectOpening} selectedOpening={selectedOpening}
+          storage={storageConfig} leantos={previewLeantos} straightEaveFt={straightEaveFt} openings={doorWindowSelections}
+          onMoveOpening={moveItemOnWall} onSelectOpening={handleSelectOpening} onDeleteOpening={handleDeleteOpening}
+          selectedOpening={!zipLocked && ["center", "storage"].includes(selectedOpening?.section) ? selectedOpening : null}
           onWallSelect={rightPanelMode === "openings" ? handlePreviewWallSelect : null}
           selectedWall={rightPanelMode === "openings" ? { section: activeSection, wall: activeWall } : null}
           gutters={guttersSelection === "Gutters" ? (RAIN_GUTTER_SIDE_KEY[rainGuttersSelection] ?? "left") : "none"}
@@ -3137,6 +3689,7 @@ export default function ConfiguratorView({ data }) {
           installationSurface={addOnItems[surfaceFeature?.feature_id]?.description ?? DEFAULT_INSTALLATION_SURFACE}
           roofExtension={roofExtensionFt}
           onCaptureReady={handleCaptureReady}
+          pdfTitle={`${selectedStyle?.name ?? "Building"} (${titleSize})`}
           showGrid={false}
         />
 
@@ -3146,7 +3699,7 @@ export default function ConfiguratorView({ data }) {
       <div style={{ flex: `0 0 ${RIGHT_PANEL_WIDTH}`, display: "flex", flexDirection: "column", position: "relative", minWidth: 0, pointerEvents: zipLocked ? "none" : undefined, userSelect: zipLocked ? "none" : undefined }} className="psb-config-panel">
         {/* Fixed header */}
         <div className="p-3 border-bottom" style={{ flexShrink: 0 }}>
-          <div className="psb-config-title">{selectedStyle?.name} ({width}×{length}×{height}{isFreeStandingLeanto ? `×${effFrontHeight}` : loafingLowEave != null ? `×${loafingLowEave}` : ""})</div>
+          <div className="psb-config-title">{selectedStyle?.name} ({titleSize})</div>
           
           {/* Fixed location panel (above buttons) */}
           {/* Re-enabled while the configurator is locked so this panel is the
@@ -3228,10 +3781,13 @@ export default function ConfiguratorView({ data }) {
                 className={`psb-tab-btn ${rightPanelMode === mode ? "is-active" : ""}`}
                 aria-pressed={rightPanelMode === mode}
                 title={label}
-                onClick={() => setRightPanelMode(mode)}>
+                onClick={() => openTab(mode)}>
                 <AppIcon icon={icon} /> <span className="psb-tab-label">{label}</span>
               </Button>
             ))}
+          </div>
+          <div className="small text-muted mt-1" style={{ minHeight: 18 }} aria-live="polite">
+            {pricesLoading ? "Updating prices…" : ""}
           </div>
         </div>
 
@@ -3299,8 +3855,8 @@ export default function ConfiguratorView({ data }) {
               </div>
             </div>
 
-            {/* Roof Pitch — hidden for the Loafing Shed (fixed 3/12) */}
-            {!isLoafingShed && (<>
+            {/* Roof Pitch — hidden for the Loafing Shed and Free Standing Lean To (fixed 3/12) */}
+            {!isLoafingShed && !isFreeStandingLeanto && (<>
             <SectionDivider />
             {/* Roof Pitch */}
             <div className="mb-3">
@@ -3487,30 +4043,27 @@ export default function ConfiguratorView({ data }) {
               </div>
             )}
             <div className="row g-2 mb-3">
-              <div className={isFreeStandingLeanto ? "col-3" : "col-4"}>
+              <div className="col-4">
                 <label className="form-label small mb-0">Width</label>
                 <select className="form-select form-select-sm" value={width}
                   onChange={(e) => handleWidthChange(Number(e.target.value))}>
                   {[...new Set([width, ...widths])].sort((a, b) => a - b).map((w) => <option key={w} value={w}>{w}&apos;</option>)}
                 </select>
               </div>
-              <div className={isFreeStandingLeanto ? "col-3" : "col-4"}>
+              <div className="col-4">
                 <label className="form-label small mb-0">Frame Length</label>
                 <select className="form-select form-select-sm" value={length}
                   onChange={(e) => setLength(Number(e.target.value))}>
                   {[...new Set([length, ...lengths])].sort((a, b) => a - b).map((l) => <option key={l} value={l}>{l}&apos;</option>)}
                 </select>
               </div>
-              <div className={isFreeStandingLeanto ? "col-3" : "col-4"}>
-                <label className="form-label small mb-0">{isFreeStandingLeanto ? "Back Height" : "Leg Height"}</label>
+              <div className="col-4">
+                <label className="form-label small mb-0">Leg Height</label>
                 <select className="form-select form-select-sm" value={height}
                   onChange={(e) => setHeight(Number(e.target.value))}>
                   {[...new Set([height, ...heights])].sort((a, b) => a - b).map((hv) => <option key={hv} value={hv}>{legHeightLabel(hv)}</option>)}
                 </select>
               </div>
-              {isFreeStandingLeanto && (
-                <DimensionSpinner label="Front Height" value={effFrontHeight} options={frontHeightOptions} onChange={setFrontHeight} col="col-3" />
-              )}
             </div>
 
             {/* Per-lean-to sizes — reflected here and editable in Sides & Ends (kept in sync) */}
@@ -3532,7 +4085,7 @@ export default function ConfiguratorView({ data }) {
                       <label className="form-label small mb-0">Width</label>
                       <select className="form-select form-select-sm" value={lt.width_ft}
                         onChange={(e) => setLeantos((prev) => prev.map((item, i) => i === ltIdx ? { ...item, width_ft: Number(e.target.value) } : item))}>
-                        {ltWidths.filter((v) => v < (isSide ? width : length)).map((w) => <option key={w} value={w}>{w}&apos;</option>)}
+                        {ltWidths.filter((v) => leantoWidthFits(v, isSide ? width : length)).map((w) => <option key={w} value={w}>{w}&apos;</option>)}
                       </select>
                     </div>
                     <div className="col-4">
@@ -3580,10 +4133,15 @@ export default function ConfiguratorView({ data }) {
                 {panelLocations.map((loc) => {
                   // Custom wall options come from metal_m_panel_pricing where the
                   // panel type is "Custom" (matched to this wall's location_type).
-                  const locOpts = getCustomWallOptions({
+                  const locOpts = getCustomWallChoices({
                     panelPricing,
                     panelTypes,
+                    panelPriceRegions,
+                    regionId: selectedRegion?.region_id ?? null,
                     locationType: loc.location_type,
+                    span: loc.location_type === "end" ? width : length,
+                    height,
+                    selectedId: wallSelections[loc.location_id],
                   });
                   return (
                     <div key={loc.location_id} className="mb-2">
@@ -3609,7 +4167,7 @@ export default function ConfiguratorView({ data }) {
               <div className="mb-3">
                 <div className="fw-semibold mb-2">J-Trim: <span className="text-muted">{jTrimSelection}</span></div>
                 <div className="d-flex flex-column gap-2">
-                  {["None on Sides", "Add J-Trim (Sides)"].map((opt) => {
+                  {[jTrimOptions.none, jTrimOptions.add].map((opt) => {
                     const id = `j-trim-${opt.toLowerCase().replace(/\s+/g, "-")}`;
                     return (
                       <div key={opt} className="form-check d-flex align-items-center">
@@ -3620,7 +4178,7 @@ export default function ConfiguratorView({ data }) {
                           id={id}
                           value={opt}
                           checked={jTrimSelection === opt}
-                          onChange={() => setJTrimSelection(opt)}
+                          onChange={() => setJTrimAdded(opt === jTrimOptions.add)}
                           style={{ width: "1.25rem", height: "1.25rem", marginRight: "0.5rem", marginTop: 0, flexShrink: 0 }}
                         />
                         <label className="form-check-label" htmlFor={id}>
@@ -3830,10 +4388,15 @@ export default function ConfiguratorView({ data }) {
                         // end-wall list for the two ends.
                         const customId = lt.customWalls?.[wk] ?? "";
                         const sideLocType = (panelLocations ?? []).find((loc) => loc.location_type !== "end")?.location_type;
-                        const panelOpts = getCustomWallOptions({
+                        const panelOpts = getCustomWallChoices({
                           panelPricing,
                           panelTypes,
+                          panelPriceRegions,
+                          regionId: selectedRegion?.region_id ?? null,
                           locationType: wk === "outer" ? sideLocType : "end",
+                          span: wk === "outer" ? lt.length_ft ?? lt.width_ft : lt.width_ft,
+                          height: lt.height_ft,
+                          selectedId: customId,
                         });
                         const setWall = (wallValue, panelId) => setLeantos((prev) => prev.map((item, i) => {
                           if (i !== ltIdx) return item;
@@ -3881,7 +4444,7 @@ export default function ConfiguratorView({ data }) {
                       <label className="form-label small mb-0">Width</label>
                       <select className="form-select form-select-sm" value={lt.width_ft}
                         onChange={(e) => setLeantos((prev) => prev.map((item, i) => i === ltIdx ? { ...item, width_ft: Number(e.target.value) } : item))}>
-                        {ltWidths.filter((v) => v < (isSide ? width : length)).map((w) => <option key={w} value={w}>{w}&apos;</option>)}
+                        {ltWidths.filter((v) => leantoWidthFits(v, isSide ? width : length)).map((w) => <option key={w} value={w}>{w}&apos;</option>)}
                       </select>
                     </div>
                     <div className="col-4">
@@ -4008,7 +4571,7 @@ export default function ConfiguratorView({ data }) {
             {/* Guard: wall is open — no items allowed */}
             {activeSection === "center" && walls3d[activeWall] === false ? (
               <div className="alert alert-secondary small py-2">
-                This wall is open. Change the wall mode in the <strong>Building</strong> tab to add items.
+                This wall is open. Change the wall mode in the <strong>Sides &amp; Ends</strong> tab to add items.
               </div>
             ) : (
             <>
@@ -4036,15 +4599,61 @@ export default function ConfiguratorView({ data }) {
                     <ItemCard key={type} type={type} label={label} items={items} onAdd={addItemToWall} />
                   );
                 })}
+                {customFrameoutRows.length > 0 && isAccessoryAllowed(styleProfile, "frameout") && (
+                  <ItemCard type="frameout" label="Custom Frameout" items={[null]} onAdd={() => setCustomFrameout({ idx: null })} />
+                )}
               </div>
+              {frameoutPanel && (
+                <div className="border rounded p-3 mt-3">
+                  <div className="fw-semibold small mb-2">Custom Size Frameout</div>
+                  {frameoutPanel.widths.length === 0 ? (
+                    <p className="text-muted small mb-2">No priced frameout size fits this wall.</p>
+                  ) : (
+                    <>
+                      <div className="row g-2 mb-2">
+                        <div className="col-6">
+                          <label className="form-label small mb-1" htmlFor="cf-width">Width</label>
+                          <select id="cf-width" className="form-select form-select-sm" value={frameoutPanel.w}
+                            onChange={(e) => setCustomFrameout((p) => ({ ...p, width: Number(e.target.value) }))}>
+                            {frameoutPanel.widths.map((v) => <option key={v} value={v}>{v}&apos;</option>)}
+                          </select>
+                        </div>
+                        <div className="col-6">
+                          <label className="form-label small mb-1" htmlFor="cf-height">Height</label>
+                          <select id="cf-height" className="form-select form-select-sm" value={frameoutPanel.h}
+                            onChange={(e) => setCustomFrameout((p) => ({ ...p, height: Number(e.target.value) }))}>
+                            {frameoutPanel.heights.map((v) => <option key={v} value={v}>{v}&apos;</option>)}
+                          </select>
+                        </div>
+                      </div>
+                      <div className="d-flex justify-content-between small mb-2">
+                        <span>Price</span>
+                        <span className="fw-semibold">{formatCurrency(frameoutPanel.price)}</span>
+                      </div>
+                    </>
+                  )}
+                  <div className="d-flex justify-content-end gap-2">
+                    <Button type="button" size="sm" variant="ghost" onClick={() => setCustomFrameout(null)}>Cancel</Button>
+                    {frameoutPanel.widths.length > 0 && (
+                      <Button type="button" size="sm" variant="primary" onClick={saveCustomFrameout}>
+                        {frameoutPanel.editIdx == null ? "Add" : "Save"}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Items on current wall */}
             {currentWallItems.length > 0 && <SectionDivider />}
             {currentWallItems.length > 0 && (
               <div className="mb-3">
-                <div className="fw-semibold small mb-1">Items on wall ({currentWallItems.length})</div>
-                {currentWallItems.map((item, idx) => {
+                <div className="fw-semibold small mb-1 d-flex align-items-center gap-1" role="button"
+                  onClick={() => setItemsOnWallOpen((open) => !open)}>
+                  <AppIcon icon={itemsOnWallOpen ? "chevron-up" : "chevron-down"} style={{ fontSize: 11 }} />
+                  Items on wall ({currentWallItems.length})
+                </div>
+                {itemsOnWallOpen && currentWallItems.map((item, idx) => {
                   const wallW = getWallWidthFt(activeWall, activeSection, width, length, leantos, storageConfig);
                   const wallH = getWallHeightFt(activeSection, height, leantos, activeWall);
                   const dims = parseItemDimensions(item.name);
@@ -4052,29 +4661,118 @@ export default function ConfiguratorView({ data }) {
                   const tooTall = dims && dims.heightFt > wallH - HEIGHT_CLEARANCE_FT;
                   const hasViolation = tooWide || tooTall;
                   const isEditing = editingItemIdx === idx;
-                  const dbItem = isEditing
-                    ? doorWindowItems.find(i => String(i.item_id) === String(item.item_id))
-                      ?? legacyDoorWindowItems.find(i => String(i.item_id) === String(item.item_id))
-                    : null;
-                  const isLegacyWindow = dbItem && resolveOpeningType(dbItem) === "window"
-                    && !doorWindowItems.some(i => String(i.item_id) === String(item.item_id));
-                  const variants = isEditing && dbItem
-                    ? [...(isLegacyWindow ? [dbItem] : []), ...doorWindowItems.filter(i => resolveOpeningType(i) === resolveOpeningType(dbItem))]
+                  const isListed = doorWindowItems.some(i => String(i.item_id) === String(item.item_id));
+                  // Placed from the Pricing page options, but not offered in this region.
+                  const notOffered = !isListed && String(item.item_id ?? "").startsWith("feature-option:");
+                  // Collapsible options panel: Door Swing (walk doors) and
+                  // Corners (roll-up doors). Open by default.
+                  const swingOptions = doorSwingOptions(item);
+                  const cornerOptions = resolveOpeningType(item) === "rollup_door" ? ROLLUP_CORNERS : [];
+                  const hasOptions = swingOptions.length > 0 || cornerOptions.length > 0;
+                  const itemKey = `${activeSection}:${activeWall}:${idx}`;
+                  const isExpanded = hasOptions && !collapsedItemKeys.has(itemKey);
+                  // Roll-up on a center side wall that spans a leg (legs every
+                  // LEG_SPACING_FT along the length, corners excluded).
+                  const hitsLeg = cornerOptions.length > 0 && activeSection === "center" && (activeWall === "left" || activeWall === "right") && (() => {
+                    const box = openingBoxes(currentWallItems, length)[idx];
+                    if (!box) return false;
+                    const bays = Math.max(1, Math.round(length / LEG_SPACING_FT));
+                    for (let b = 1; b < bays; b++) {
+                      const legFt = -length / 2 + (length * b) / bays;
+                      if (legFt > box.pos - box.width / 2 + 0.01 && legFt < box.pos + box.width / 2 - 0.01) return true;
+                    }
+                    return false;
+                  })();
+                  // An item that is no longer listed stays as the first choice.
+                  const variants = isEditing
+                    ? [...(isListed ? [] : [item]), ...doorWindowItems.filter(i => resolveOpeningType(i) === resolveOpeningType(item))]
                     : [];
                   return (
                   <div key={idx} className="mb-1">
                     <div
                       className={`d-flex justify-content-between align-items-center py-1 ps-2 border-start border-3 ${hasViolation ? "border-danger" : "border-primary"}`}
-                      style={{ background: selectedOpening?.wall === activeWall && selectedOpening?.idx === idx ? "#e9f0fb" : hasViolation ? "#fff5f5" : undefined, cursor: "pointer" }}
-                      onClick={() => setSelectedOpening({ wall: activeWall, idx })}
+                      style={{ background: selectedOpening?.section === activeSection && selectedOpening?.wall === activeWall && selectedOpening?.idx === idx ? "#e9f0fb" : hasViolation ? "#fff5f5" : undefined, cursor: "pointer" }}
+                      onClick={() => setSelectedOpening({ section: activeSection, wall: activeWall, idx })}
                       title={hasViolation ? `⚠ ${tooWide ? "Too wide" : "Too tall"} for this wall — remove or resize the building` : ""}>
-                      <span className="small">{hasViolation && <AppIcon icon="ban" className="text-danger me-1" style={{ fontSize: 10 }} />}{item.name}</span>
+                      <span className="small">
+                        {hasViolation && <AppIcon icon="ban" className="text-danger me-1" style={{ fontSize: 10 }} />}{item.name}
+                        {swingOptions.length > 0 && <span className="text-muted ms-1">· {doorSwingOf(item)}</span>}
+                        {cornerOptions.length > 0 && <span className="text-muted ms-1">· {rollupCornersOf(item)}</span>}
+                      </span>
                       <div className="d-flex align-items-center gap-3">
-                        <AppIcon icon="pen" className={isEditing ? "text-primary" : "text-muted"} style={{ fontSize: 14, cursor: "pointer", padding: 2 }} onClick={() => setEditingItemIdx(isEditing ? null : idx)} />
+                        {hasOptions && (
+                          <AppIcon icon={isExpanded ? "chevron-up" : "chevron-down"} className={isExpanded ? "text-primary" : "text-muted"} style={{ fontSize: 14, cursor: "pointer", padding: 2 }} title="Door options"
+                            onClick={(e) => { e.stopPropagation(); toggleItemOptions(itemKey); }} />
+                        )}
+                        <AppIcon icon="pen" className={isEditing ? "text-primary" : "text-muted"} style={{ fontSize: 14, cursor: "pointer", padding: 2 }} onClick={() => {
+                          if (isCustomFrameout(item)) setCustomFrameout({ idx, width: dims.widthFt, height: dims.heightFt });
+                          else setEditingItemIdx(isEditing ? null : idx);
+                        }} />
                         <AppIcon icon="copy" className="text-muted" style={{ fontSize: 14, cursor: "pointer", padding: 2 }} onClick={() => duplicateItemOnWall(idx)} title="Duplicate" />
-                        <AppIcon icon="trash" className="text-danger" style={{ fontSize: 14, cursor: "pointer", padding: 2 }} onClick={() => removeItemFromWall(idx)} />
+                        <AppIcon icon="trash" className="text-danger" style={{ fontSize: 14, cursor: "pointer", padding: 2 }} onClick={(e) => { e.stopPropagation(); removeItemFromWall(idx); }} />
                       </div>
                     </div>
+                    {notOffered && (
+                      <div className="text-danger small ps-2">Not offered in this delivery region. Change or remove it.</div>
+                    )}
+                    {isExpanded && (
+                      <div className="ps-3 py-2 border-start border-3 border-primary" style={{ background: "#f8f9fa", borderRadius: "0 0 4px 4px" }}>
+                        {swingOptions.length > 0 && (<>
+                        <div className="small fw-semibold mb-1">Door Swing</div>
+                        <div className="d-flex flex-wrap gap-3">
+                          {swingOptions.map((opt) => (
+                            <label key={opt} className="form-check small mb-0">
+                              <input type="radio" className="form-check-input" name={`swing-${itemKey}`}
+                                checked={doorSwingOf(item) === opt} onChange={() => setItemSwing(idx, opt)} />
+                              <span className="form-check-label">{opt}</span>
+                            </label>
+                          ))}
+                        </div>
+                        </>)}
+                        {cornerOptions.length > 0 && (<>
+                        <div className="small mb-1">
+                          <span className="fw-semibold">Corners:</span> <span className="text-muted">{rollupCornersOf(item)}</span>
+                        </div>
+                        {cornerOptions.map((opt) => (
+                          <label key={opt} className="form-check small mb-1 d-block">
+                            <input type="radio" className="form-check-input" name={`corners-${itemKey}`}
+                              checked={rollupCornersOf(item) === opt} onChange={() => setItemOptions(idx, { corners: opt })} />
+                            <span className="form-check-label">{opt}</span>
+                          </label>
+                        ))}
+                        {hitsLeg && (
+                          <div className="text-danger small mt-2">Item intersects with building leg, a header for support may be required at an additional cost</div>
+                        )}
+                        <hr className="my-2" />
+                        <div className="small fw-semibold mb-1">Seal Options</div>
+                        {ROLLUP_SEALS.map((opt) => (
+                          <label key={opt} className="form-check small mb-1 d-block">
+                            <input type="radio" className="form-check-input" name={`seal-${itemKey}`}
+                              checked={rollupSealOf(item) === opt} onChange={() => setItemOptions(idx, { seal: opt })} />
+                            <span className="form-check-label">{opt}{opt !== ROLLUP_SEALS[0] && (() => {
+                              const sp = rollupSealPriceFor(item, opt);
+                              return sp == null
+                                ? <span className="text-muted"> (no price for this size)</span>
+                                : sp > 0 ? <span className="text-muted"> (+{formatCurrency(sp)})</span> : null;
+                            })()}</span>
+                          </label>
+                        ))}
+                        <hr className="my-2" />
+                        <div className="small fw-semibold mb-1">Easy Roller RUD Openers</div>
+                        {ROLLUP_OPENERS.map((opt) => (
+                          <label key={opt} className="form-check small mb-1 d-block">
+                            <input type="radio" className="form-check-input" name={`opener-${itemKey}`}
+                              checked={rollupOpenerOf(item) === opt} onChange={() => setItemOptions(idx, { opener: opt })} />
+                            <span className="form-check-label">{opt}{opt !== ROLLUP_OPENERS[0] && easyOpenerPrice > 0 && <span className="text-muted"> (+{formatCurrency(easyOpenerPrice)})</span>}</span>
+                          </label>
+                        ))}
+                        <div className="text-muted mt-2" style={{ fontSize: 11 }}>
+                          Note that wall layout may be adjusted based on construction requirements.<br />
+                          Roll Up Doors w/ Chain Hoist Require Service doors to be added to building
+                        </div>
+                        </>)}
+                      </div>
+                    )}
                     {isEditing && variants.length > 0 && (
                       <div className="ps-3 py-1" style={{ background: "#f8f9fa", borderRadius: "0 0 4px 4px" }}>
                         <select className="form-select form-select-sm" value={item.item_id}
@@ -4106,13 +4804,19 @@ export default function ConfiguratorView({ data }) {
           <div className="p-3">
             <div className="fw-semibold mb-2">Colors</div>
             <p className="psb-color-note mb-3">Actual colors may vary slightly from the screen color shown. Contact us for a sample.</p>
-            {colorGroups.filter((group) => isColorGroupVisible(group, walls3d)).map((group) => {
+            {colorGroups.filter((group) => isColorGroupVisible(group, { ...walls3d, storage: !!storageConfig }, { hasRollupDoor })).map((group) => {
               const groupOpts = colorOptions.filter((o) => o.color_group_id === group.color_group_id);
               const selectedOptId = colorSelections[group.color_group_id];
               const selectedOpt = resolveSelectedColorOption(groupOpts, group.color_group_id, selectedOptId);
+              const sections = colorCategorySections(groupOpts, colorCategories);
+              const openSection = sections.find((s) => s.key === openColorCategory[group.color_group_id])
+                ?? sections.find((s) => s.opts.some((o) => o.color_option_id === selectedOptId))
+                ?? sections[0];
+              const sectionOpts = openSection?.opts ?? [];
+              // A default color given only as a hex code is not a group option: list it first.
               const displayOpts = selectedOpt && !groupOpts.some((o) => o.color_option_id === selectedOpt.color_option_id)
-                ? [selectedOpt, ...groupOpts]
-                : groupOpts;
+                ? [selectedOpt, ...sectionOpts]
+                : sectionOpts;
               return (
                 <div key={group.color_group_id} className="mb-4">
                   <div className="psb-color-group-title">{group.name}</div>
@@ -4120,6 +4824,23 @@ export default function ConfiguratorView({ data }) {
                     <span className="fw-semibold">Selected:</span>{" "}
                     {selectedOpt ? formatColorLabel(selectedOpt.name, selectedOpt.upcharge) : "None"}
                   </div>
+                  {sections.length > 1 && (
+                    <div className="d-flex flex-column gap-1 mb-3" role="radiogroup" aria-label={`${group.name} category`}>
+                      {sections.map((s) => {
+                        const id = `color-category-${group.color_group_id}-${s.key}`;
+                        const isOpen = s.key === openSection.key;
+                        return (
+                          <div key={s.key} className="form-check d-flex align-items-center">
+                            <input className="form-check-input" type="radio" name={`color-category-${group.color_group_id}`} id={id}
+                              checked={isOpen}
+                              onChange={() => setOpenColorCategory((prev) => ({ ...prev, [group.color_group_id]: s.key }))}
+                              style={{ width: "1.25rem", height: "1.25rem", marginRight: "0.5rem", marginTop: 0, flexShrink: 0 }} />
+                            <label className={`form-check-label${isOpen ? "" : " text-muted"}`} htmlFor={id}>{s.label}</label>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                   <div className="psb-color-grid">
                     {displayOpts.map((opt) => (
                       <div key={opt.color_option_id} className="psb-color-cell">
@@ -4146,25 +4867,35 @@ export default function ConfiguratorView({ data }) {
               </div>
             )}
 
-            {sidingFeature && (
-              <>
-                <SectionDivider />
-                <div className="fw-semibold mb-2 mt-3">Siding Direction</div>
-                <select className="form-select form-select-sm"
-                  value={sidingOptionId ?? ""} onChange={(e) => changeSidingOption(e.target.value ? Number(e.target.value) : null)}>
-                  <option value="">Default</option>
-                  {sidingOptions.map((o) => (
-                    <option key={o.option_id} value={o.option_id}>{o.name}</option>
-                  ))}
-                </select>
-              </>
-            )}
           </div>
         )}
 
         {/* ─── TAB: MATERIALS (Add-Ons) ────────── */}
         {rightPanelMode === "materials" && (
           <div className="p-3">
+            {/* Side Wall Siding Panels — only when a wall is Enclosed (Commercial: Vertical only) */}
+            {anyWallEnclosed && sidingChoices.length > 0 && (<>
+              <div className="mb-3">
+                <div className="fw-semibold mb-1">
+                  Side Wall Siding Panels:{" "}
+                  <span className="text-muted fw-normal">{sidingChoices.find((o) => o.option_id === sidingOptionId)?.name ?? ""}</span>
+                </div>
+                <div className="d-flex flex-column gap-1">
+                  {sidingChoices.map((o) => {
+                    const id = `siding-panel-${o.option_id}`;
+                    return (
+                      <div key={o.option_id} className="form-check d-flex align-items-center">
+                        <input className="form-check-input" type="radio" name="siding-panel" id={id}
+                          checked={sidingOptionId === o.option_id} onChange={() => changeSidingOption(o.option_id)}
+                          style={{ width: "1.25rem", height: "1.25rem", marginRight: "0.5rem", marginTop: 0, flexShrink: 0 }} />
+                        <label className="form-check-label" htmlFor={id}>{o.name}</label>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+              {materialSectionFeatures.length > 0 && <SectionDivider />}
+            </>)}
             {materialSectionFeatures.length === 0 && <p className="text-muted small">No add-on features available for this style.</p>}
             {materialSectionFeatures.map((feat, idx) => (
               <div key={feat.feature_id}>
@@ -4526,12 +5257,24 @@ export default function ConfiguratorView({ data }) {
         {/* ─── TAB: SERVICES, FINANCING & WARRANTY ─── */}
         {rightPanelMode === "services" && (
           <div className="p-3">
+            {/* Connection Fee — moved here from Materials (same selector + pricing). */}
+            {connectionFeeFeatures.map((feat, idx) => (
+              <div key={feat.feature_id}>
+                {idx > 0 && <SectionDivider />}
+                <FeatureSelector feature={feat} options={options} framings={framings}
+                  rates={rates} addOnItems={addOnItems} updateAddOn={updateAddOn}
+                  width={width} length={length} panelLocations={panelLocations}
+                  onFramingChange={handleFrameGaugeChange} />
+              </div>
+            ))}
+            {connectionFeeFeatures.length > 0 && otherFeesFeatures.length > 0 && <SectionDivider />}
             {/* Other Fees — moved here from Materials; checkboxes so any
                 combination of fees can be picked (each priced separately). */}
             {otherFeesFeatures.map((feat, idx) => (
               <div key={feat.feature_id}>
                 {idx > 0 && <SectionDivider />}
-                <MultiFixedSelector feature={{ ...feat, description: featureSubtext(feat) }} options={options}
+                {/* Easy Door Opener is picked per roll-up door (Doors & Windows), not here. */}
+                <MultiFixedSelector feature={{ ...feat, description: featureSubtext(feat) }} options={options.filter((o) => o !== easyOpenerOption)}
                   addOnItems={addOnItems} updateAddOn={updateAddOn} />
               </div>
             ))}
@@ -5030,6 +5773,19 @@ function LtRadioGroup({ sideKey, field, label, value, options, onChange }) {
 }
 
 // ─── ITEM CARD (IdeaRoom-style visual add button) ──────────
+
+// Colors of one group split by category, in category order. Colors with no
+// active category go last under "Other Colors". Empty sections are left out.
+function colorCategorySections(opts, categories) {
+  const known = new Set(categories.map((c) => String(c.category_id)));
+  const sections = categories.map((c) => ({
+    key: String(c.category_id),
+    label: c.category_name?.trim() || `Category ${c.category_id}`,
+    opts: opts.filter((o) => String(o.category_id) === String(c.category_id)),
+  }));
+  sections.push({ key: "other", label: "Other Colors", opts: opts.filter((o) => !known.has(String(o.category_id))) });
+  return sections.filter((s) => s.opts.length > 0);
+}
 
 function ItemCard({ type, label, items, onAdd }) {
   return (
