@@ -386,6 +386,12 @@ export function isCustomPanelType(panelType) {
   return String(panelType?.panel_name ?? "").toLowerCase().includes("custom");
 }
 
+// Price rows of the Panel pricing page ("3' Panel Horizontal Price (0-40 ft)").
+// They hold prices only and are not a panel to pick for a wall.
+function isPanelPriceRow(row) {
+  return /^\s*\d[\d\s./]*['’′]?\s*panel\b.*\bprice\b/i.test(String(row?.option_name ?? ""));
+}
+
 /**
  * Options for one wall's "Custom" combo box.
  *
@@ -406,8 +412,13 @@ export function getCustomWallOptions({ panelPricing = [], panelTypes = [], locat
     .filter((row) => {
       const type = typeById.get(row.panel_type_id);
       if (!type || !isCustomPanelType(type)) return false;
+      if (isPanelPriceRow(row)) return false;
       const typeLoc = String(type.location_type ?? "").toLowerCase();
       if (typeLoc && locType && typeLoc !== locType) return false;
+      // Generated Top panels are for side walls only.
+      if (row.sideOnly && locType !== "side") return false;
+      // Generated Extended Gable panels are for end walls only.
+      if (row.endOnly && locType !== "end") return false;
       return true;
     })
     .map((row) => ({ ...row, label: row.option_name ?? `Panel ${row.panel_pricing_id}` }));
@@ -434,7 +445,7 @@ function customPanelKey(row) {
  * without a region; rows mapped only to other regions are skipped.
  * Returns the selected row with price = null when no price fits.
  */
-export function resolveCustomWallRow({ panelPricing = [], panelPriceRegions = {}, regionId = null, panelPricingId, span, height }) {
+export function resolveCustomWallRow({ panelPricing = [], panelPriceRegions = {}, regionId = null, panelPricingId, span, height, topPriceOf = null }) {
   const selected = (panelPricing ?? []).find((r) => String(r.panel_pricing_id) === String(panelPricingId));
   if (!selected) return null;
   const key = customPanelKey(selected);
@@ -452,14 +463,23 @@ export function resolveCustomWallRow({ panelPricing = [], panelPriceRegions = {}
   // Exact height first, then a row with a width over a blank one.
   const score = (row) => (row.height != null ? 2 : 0) + (row.width != null || row.max_width != null ? 1 : 0);
   const best = [...pool].sort((a, b) => score(b) - score(a))[0];
-  return best ?? { ...selected, price: null };
+  const row = best ?? { ...selected, price: null };
+  // Every Top panel (sides) and Extended Gable (ends) uses the Fully Enclosed
+  // wall price at the panel's height; other panels without their own price
+  // (Fully Enclosed) use it at the building height.
+  const isPartial = customTopPanelFt(row) != null || customExtGableFt(row) != null;
+  if (!topPriceOf || (!isPartial && row.price != null)) return row;
+  // topPriceOf returns a price, or { price, siding_style } when the price is
+  // for one siding style (small Extended Gable panels).
+  const priced = topPriceOf(row);
+  return priced != null && typeof priced === "object" ? { ...row, ...priced } : { ...row, price: priced };
 }
 
 /**
  * Dropdown choices of one wall: one entry per Custom panel (not per price row).
  * Panels mapped only to other regions are hidden unless already selected.
  */
-export function getCustomWallChoices({ panelPricing = [], panelTypes = [], panelPriceRegions = {}, regionId = null, locationType, span, height, selectedId = null }) {
+export function getCustomWallChoices({ panelPricing = [], panelTypes = [], panelPriceRegions = {}, regionId = null, locationType, span, height, selectedId = null, maxTopFt = null, topPriceOf = null }) {
   const groups = new Map();
   for (const row of getCustomWallOptions({ panelPricing, panelTypes, locationType })) {
     const key = customPanelKey(row);
@@ -470,13 +490,30 @@ export function getCustomWallChoices({ panelPricing = [], panelTypes = [], panel
     const ids = panelPriceRegions?.[String(row.panel_pricing_id)] ?? [];
     return ids.length === 0 || (regionId != null && ids.some((id) => Number(id) === Number(regionId)));
   };
-  const visible = [...groups.values()].filter((rows) =>
-    rows.some(inRegion) || rows.some((r) => String(r.panel_pricing_id) === String(selectedId)));
+  const isSelected = (r) => String(r.panel_pricing_id) === String(selectedId);
+  let visible = [...groups.values()].filter((rows) => rows.some(inRegion) || rows.some(isSelected));
+  // maxTopFt set: partial panels up to that size ("Top - N'" on side walls,
+  // "Extended Gable End - N'" on end walls), listed smallest to largest after
+  // Fully Enclosed and the other panels.
+  if (maxTopFt != null) {
+    const isEnd = String(locationType ?? "").toLowerCase() === "end";
+    const ft = (rows) => customPartialFt(rows[0], locationType) ?? 0;
+    // Gable panels belong on the ends and Top panels on the sides; one already
+    // picked stays visible.
+    const isWrongWall = (rows) => (isEnd
+      ? customTopPanelFt(rows[0]) != null
+      : String(deriveCustomRenderType(rows[0])).includes("gable"));
+    const rank = (rows) => (isFullyEnclosedRow(rows[0]) ? -1 : ft(rows));
+    visible = visible
+      .filter((rows) => ft(rows) <= maxTopFt && (!isWrongWall(rows) || rows.some(isSelected)))
+      .sort((a, b) => rank(a) - rank(b));
+  }
   return visible.map((rows) => {
-    const row = rows[0];
+    // The selected row keeps its own id so the dropdown can show it.
+    const row = rows.find(isSelected) ?? rows[0];
     const siding = deriveCustomSidingStyle(row);
     const sameName = visible.filter((other) => normName(other[0].option_name) === normName(row.option_name)).length > 1;
-    const resolved = resolveCustomWallRow({ panelPricing, panelPriceRegions, regionId, panelPricingId: row.panel_pricing_id, span, height });
+    const resolved = resolveCustomWallRow({ panelPricing, panelPriceRegions, regionId, panelPricingId: row.panel_pricing_id, span, height, topPriceOf });
     const sidingText = sameName && siding ? ` (${siding.charAt(0).toUpperCase()}${siding.slice(1)})` : "";
     return { ...row, label: `${row.label}${sidingText}${resolved?.price == null ? " - price not set" : ""}` };
   });
@@ -527,9 +564,221 @@ export function deriveCustomRenderType(row) {
 
   // Partial top panel ("Top - 3' Panel") = "top_N".
   if (/\btop\b/.test(name)) {
+    // "Top - 1/2 Panel" (no foot mark) = half a panel, not half a foot.
+    if (/^\D*1\s*\/\s*2\s*panel/.test(name)) return `top_${HALF_PANEL_FT}`;
     return heightFt != null ? `top_${heightFt}` : "enclosed";
   }
   return "enclosed";
+}
+
+// Feet of a partial top panel ("Top - 3' Panel" → 3); null for other panels.
+function customTopPanelFt(row) {
+  const type = deriveCustomRenderType(row);
+  return typeof type === "string" && type.startsWith("top_") ? Number(type.slice(4)) : null;
+}
+
+// Feet below the eave of an extended gable ("Extended Gable End - 3' Panel"
+// → 3); null for other panels.
+function customExtGableFt(row) {
+  const type = deriveCustomRenderType(row);
+  return typeof type === "string" && type.startsWith("ext_gable_") ? Number(type.slice(10)) : null;
+}
+
+// The partial panel size that applies to a wall: Extended Gable on the ends,
+// Top panel on the sides.
+function customPartialFt(row, locationType) {
+  return String(locationType ?? "").toLowerCase() === "end" ? customExtGableFt(row) : customTopPanelFt(row);
+}
+
+// A "1/2 Panel" is half of a 3' panel.
+const HALF_PANEL_FT = 1.5;
+// Generated Top panel sizes: 1/2 panel, then 3' and up (no 1' or 2').
+const TOP_PANEL_SIZES_FT = [HALF_PANEL_FT, ...Array.from({ length: 28 }, (_, i) => i + 3)];
+
+const isFullyEnclosedRow = (row) => String(row?.option_name ?? "").toLowerCase().includes("closed");
+
+/**
+ * panelPricing plus generated rows for the side and end walls: "Fully
+ * Enclosed", and one partial panel for every TOP_PANEL_SIZES_FT size
+ * ("Top - N' Panel" on sides, "Extended Gable End - N' Panel" on ends), when
+ * the table does not offer them in this region. Partial panels get one per
+ * siding style the existing ones use. Generated rows have a negative
+ * panel_pricing_id and no price of their own (see lookupTopPanelPrice). A real
+ * row for that size replaces the generated one.
+ */
+export function withGeneratedTopPanels({ panelPricing = [], panelTypes = [], panelPriceRegions = {}, regionId = null }) {
+  const query = { panelPricing: panelPricing ?? [], panelTypes, panelPriceRegions, regionId };
+  return [
+    ...query.panelPricing,
+    ...generatedPartialPanels({ ...query, locationType: "side" }),
+    ...generatedPartialPanels({ ...query, locationType: "end" }),
+  ];
+}
+
+function generatedPartialPanels({ panelPricing, panelTypes, panelPriceRegions, regionId, locationType }) {
+  const isEnd = locationType === "end";
+  const wallOnly = isEnd ? { endOnly: true } : { sideOnly: true };
+  const nameOf = (ft) => {
+    if (isEnd) return `Extended Gable End - ${ft === HALF_PANEL_FT ? "1 1/2" : ft}' Panel`;
+    return ft === HALF_PANEL_FT ? "Top - 1/2 Panel" : `Top - ${ft}' Panel`;
+  };
+  // The Custom panel type for this wall; one without a location_type is
+  // shared by all walls and works too.
+  const customTypes = (panelTypes ?? []).filter(isCustomPanelType);
+  const locationOf = (t) => String(t.location_type ?? "").toLowerCase();
+  const type = customTypes.find((t) => locationOf(t) === locationType) ?? customTypes.find((t) => locationOf(t) === "");
+  if (!type) return [];
+  const tops = getCustomWallOptions({ panelPricing, panelTypes, locationType }).filter((r) => customPartialFt(r, locationType) != null);
+  const inRegion = (row) => {
+    const ids = panelPriceRegions?.[String(row.panel_pricing_id)] ?? [];
+    return ids.length === 0 || (regionId != null && ids.some((id) => Number(id) === Number(regionId)));
+  };
+  const sidings = [...new Set(tops.map(deriveCustomSidingStyle))];
+  if (sidings.length === 0) sidings.push(null);
+  const code = { horizontal: 1, vertical: 2 };
+  const generated = [];
+  // No siding style: the wall follows the Siding Panel setting.
+  if (!getCustomWallOptions({ panelPricing, panelTypes, locationType }).some((r) => isFullyEnclosedRow(r) && inRegion(r))) {
+    generated.push({
+      panel_pricing_id: isEnd ? -9001 : -9000,
+      panel_type_id: type.panel_type_id,
+      feature_id: null,
+      option_name: "Fully Enclosed",
+      ...wallOnly,
+      siding_style: null,
+      width: null,
+      max_width: null,
+      height: null,
+      price: null,
+    });
+  }
+  for (const siding of sidings) {
+    const same = tops.filter((r) => deriveCustomSidingStyle(r) === siding);
+    const offered = new Set(same.filter(inRegion).map((r) => customPartialFt(r, locationType)));
+    for (const ft of TOP_PANEL_SIZES_FT) {
+      if (offered.has(ft)) continue;
+      generated.push({
+        panel_pricing_id: -((isEnd ? 10000 : 0) + ft * 10 + (code[siding] ?? 0)),
+        panel_type_id: same[0]?.panel_type_id ?? type.panel_type_id,
+        feature_id: same[0]?.feature_id ?? null,
+        option_name: nameOf(ft),
+        ...wallOnly,
+        siding_style: siding ? siding.charAt(0).toUpperCase() + siding.slice(1) : null,
+        width: null,
+        max_width: null,
+        height: null,
+        price: null,
+      });
+    }
+  }
+  return generated;
+}
+
+/**
+ * Price of a Custom panel, looked up exactly like a Fully Enclosed wall in
+ * Enclosed mode (panel type "Fully Enclosed" for this locationType, span within
+ * Width–Max Width, exact height, region rule). Span: building length for side
+ * walls, building width for end walls.
+ * The height looked up: N of "Top - N'" (sides) or "Extended Gable End - N'"
+ * (ends; the enclosed end price includes the gable); "Fully Enclosed" = the
+ * building height. Panels of 5' and below cost half of the enclosed
+ * wall price at twice their height (Top - 5' = 10' wall ÷ 2, Top - 4' = 8' wall
+ * ÷ 2, Top - 3' = 6' wall ÷ 2); the 1/2 panel costs the same as Top - 3'.
+ * null when no row matches.
+ */
+const SMALL_TOP_PANEL_MAX_FT = 5;
+
+// Partial panels up to this size use the 3' panel rows of the Panel pricing
+// page instead.
+const PANEL_TABLE_FT = 3;
+
+// True for a 3' panel price row of this wall: "... Extended Gable End - 3'
+// Panel" on the ends, "3' Panel ... Price" on the sides.
+function isPanelTableRow(row, locationType) {
+  if (locationType === "end") return customExtGableFt(row) === PANEL_TABLE_FT;
+  return isPanelPriceRow(row) && parseFloat(row.option_name) === PANEL_TABLE_FT;
+}
+
+/**
+ * Small partial panel price from the 3' panel rows of metal_m_panel_pricing:
+ * wall span (sides: building length, ends: building width) within Width–Max
+ * Width, region rows first, then rows without a region. The building's siding
+ * style wins; when it has no row for this span, the other style's row is used.
+ * The 3' panel costs the row's price, the 1/2 panel half of it.
+ * Returns { price, siding_style }, or null when no row fits.
+ */
+function lookupPanelTablePrice({ ft, locationType, panelPricing, panelTypes, panelPriceRegions, regionId, span, sidingStyle }) {
+  const typeById = new Map((panelTypes ?? []).map((t) => [Number(t.panel_type_id), t]));
+  const regionsOf = (r) => panelPriceRegions?.[String(r.panel_pricing_id)] ?? [];
+  const fits = (panelPricing ?? []).filter((r) => {
+    if (r.price == null || !isPanelTableRow(r, locationType)) return false;
+    const location = String(r.panel_location_type || typeById.get(Number(r.panel_type_id))?.location_type || "").toLowerCase();
+    if (location && location !== locationType) return false;
+    const minW = r.width != null ? Number(r.width) : null;
+    const maxW = r.max_width != null ? Number(r.max_width) : minW;
+    return (minW == null || Number(span) >= minW) && (maxW == null || Number(span) <= maxW);
+  });
+  const inRegion = fits.filter((r) => regionId != null && regionsOf(r).some((id) => Number(id) === Number(regionId)));
+  const everywhere = fits.filter((r) => regionsOf(r).length === 0);
+  const want = String(sidingStyle ?? "").toLowerCase();
+  const isWanted = (r) => deriveCustomSidingStyle(r) === want;
+  const best = inRegion.find(isWanted) ?? everywhere.find(isWanted) ?? inRegion[0] ?? everywhere[0];
+  if (!best) return null;
+  const siding = deriveCustomSidingStyle(best);
+  return {
+    price: ft < PANEL_TABLE_FT ? round2(Number(best.price) / 2) : Number(best.price),
+    siding_style: siding ? siding.charAt(0).toUpperCase() + siding.slice(1) : null,
+  };
+}
+
+export function lookupTopPanelPrice({ row, panelPricing, panelTypes, panelPriceRegions, featureId, regionId, locationType = "side", span, height = null, sidingStyle = "horizontal" }) {
+  const topFt = customPartialFt(row, locationType);
+  // Top panel or Extended Gable of 3' and below: the Panel page price. Sizes
+  // the page does not have keep the enclosed wall price below.
+  if (topFt != null && topFt <= PANEL_TABLE_FT) {
+    const tablePrice = lookupPanelTablePrice({
+      ft: topFt, locationType, panelPricing, panelTypes, panelPriceRegions, regionId, span,
+      sidingStyle: deriveCustomSidingStyle(row) ?? sidingStyle,
+    });
+    if (tablePrice) return tablePrice;
+  }
+  const ft = topFt ?? (isFullyEnclosedRow(row) ? Number(height) : null);
+  // Not a panel of this wall (a Top panel on an end): keep the row's own price.
+  if (ft == null) return row?.price ?? null;
+  if (!(ft > 0) || featureId == null) return null;
+  const lookup = (h) => lookupWallPanelPrice({ panelPricing, panelTypes, panelPriceRegions, featureId, regionId, locationType, keyword: "closed", width: span, height: h });
+  if (topFt != null && topFt <= SMALL_TOP_PANEL_MAX_FT) {
+    const base = lookup(Math.max(topFt, 3) * 2);
+    return base ? round2(base / 2) : null;
+  }
+  return lookup(ft) || null;
+}
+
+/**
+ * Walls whose selected Top panel (sides) or Extended Gable (ends) is taller
+ * than allowed (the building was made shorter) use the largest size that fits,
+ * same siding.
+ * maxTopFtOf(location) → largest size in feet, or null for no limit.
+ */
+export function limitTopPanelSelections({ selections = {}, panelLocations = [], panelPricing = [], panelPriceRegions = {}, regionId = null, maxTopFtOf }) {
+  let result = selections;
+  for (const loc of panelLocations) {
+    const max = maxTopFtOf(loc);
+    const row = findCustomWallRow(panelPricing, selections[loc.location_id]);
+    const ftOf = (r) => customPartialFt(r, loc.location_type);
+    if (max == null || !row || !(ftOf(row) > max)) continue;
+    const siding = deriveCustomSidingStyle(row);
+    const best = panelPricing
+      .filter((r) => r.panel_type_id === row.panel_type_id && deriveCustomSidingStyle(r) === siding)
+      .filter((r) => ftOf(r) != null && ftOf(r) <= max)
+      .filter((r) => {
+        const ids = panelPriceRegions?.[String(r.panel_pricing_id)] ?? [];
+        return ids.length === 0 || (regionId != null && ids.some((id) => Number(id) === Number(regionId)));
+      })
+      .sort((a, b) => ftOf(b) - ftOf(a))[0];
+    result = { ...result, [loc.location_id]: best ? best.panel_pricing_id : "" };
+  }
+  return result;
 }
 
 /**
@@ -676,6 +925,41 @@ export function resolveDefaultColorSelections(colorGroups = [], colorOptions = [
     }
     const opt = findByName(groupOptions, optionName, (o) => o.name);
     if (opt) result[group.color_group_id] = opt.color_option_id;
+  }
+  // Roof / Siding (wall) / Trim with no default (e.g. A Frame Carport has no
+  // color setup): pick the real color option closest to the standard shade
+  // the 3D used to show, preferring no-upcharge colors — so the 3D, the
+  // Colors tab, the estimate and the order form all name the same color.
+  const STANDARD_HEX = { roof: "#C89B68", wall: "#E0E0E0", trim: "#C89B68" };
+  // Roof and Trim start on "Tan" (reference carport quote); Siding keeps the
+  // closest-match pick below.
+  const DEFAULT_COLOR_NAME = { roof: "Tan", trim: "Tan" };
+  const rgb = (hex) => {
+    const m = /^#?([0-9a-f]{6})$/i.exec(String(hex ?? "").trim());
+    if (!m) return null;
+    const n = parseInt(m[1], 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  };
+  for (const group of colorGroups ?? []) {
+    if (result[group.color_group_id] != null || group.is_active === false) continue;
+    const target = String(group.render_target ?? "").toLowerCase()
+      || (/^trim$/i.test(String(group.name ?? "").trim()) ? "trim" : "");
+    const want = rgb(STANDARD_HEX[target]);
+    if (!want) continue;
+    const defaultName = String(DEFAULT_COLOR_NAME[target] ?? "").toLowerCase();
+    const named = defaultName && (colorOptions ?? []).find((o) => o.color_group_id === group.color_group_id && o.is_active !== false
+      && String(o.name ?? "").trim().toLowerCase() === defaultName);
+    if (named) { result[group.color_group_id] = named.color_option_id; continue; }
+    const candidates = (colorOptions ?? []).filter((o) => o.color_group_id === group.color_group_id && o.is_active !== false && rgb(o.hex_code));
+    const free = candidates.filter((o) => !(Number(o.upcharge) > 0));
+    const pool = free.length ? free : candidates;
+    let best = null, bestD = Infinity;
+    for (const o of pool) {
+      const c = rgb(o.hex_code);
+      const d = (c[0] - want[0]) ** 2 + (c[1] - want[1]) ** 2 + (c[2] - want[2]) ** 2;
+      if (d < bestD) { best = o; bestD = d; }
+    }
+    if (best) result[group.color_group_id] = best.color_option_id;
   }
   return result;
 }
