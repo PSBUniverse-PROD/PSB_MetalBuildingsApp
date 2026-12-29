@@ -8,7 +8,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import dynamic from "next/dynamic";
 import AppIcon from "@/shared/components/ui/AppIcon";
-import { Button, toastWarning } from "@/shared/components/ui";
+import { Button, toastError, toastSuccess, toastWarning } from "@/shared/components/ui";
 import {
   getUniqueDimensionValues,
   getLegHeightValues,
@@ -39,6 +39,7 @@ import {
   parseOpeningDimensions,
   lookupCustomFrameoutPrice,
   lookupRollupSealPrice,
+  lookupHeaderBarPrice,
   resolveDefaultColorSelections,
   resolveDefaultWallSelections,
   resolveSelectedColorOption,
@@ -50,8 +51,12 @@ import {
   isColorGroupVisible,
   isRollupColorGroup,
 } from "../data/metalBuildings.data";
+import BuildingLoadingOverlay from "../components/BuildingLoadingOverlay";
 import EstimateDetailsDrawer from "../components/EstimateDetailsDrawer";
 import { buildEstimate } from "../components/estimateDrawer.utils";
+import { SaveDesignModal, OpenDesignModal, formatDesignDate } from "../components/SavedDesigns";
+import { DESIGN_CONFIG_VERSION, refreshAddOnPrices } from "../data/savedDesign.utils";
+import { getDesignAction, saveDesignAction } from "../data/savedDesigns.actions";
 import { getStyleProfile, isFeatureAllowed, isAccessoryAllowed, resolveStyleKey, getDefaultWallMode, getStyleDefaultSetup, getBasePriceStyleId } from "../data/styleProfiles";
 import { getStyleIconPath } from "../data/styleIcons";
 import { parseOpening, resolveOpeningType, doorSwingOptions, doorSwingOf, ROLLUP_CORNERS, rollupCornersOf, ROLLUP_SEALS, ROLLUP_OPENERS, rollupSealOf, rollupOpenerOf, EASY_OPENER_FEE_NAME, hasRollupOpener } from "../data/openings";
@@ -61,7 +66,7 @@ import "./configuratorV1.css";
 
 // ─── 3D PREVIEW (client-only) ─────────────────────────────
 // Same renderer as ConfiguratorViewV2 (BuildingPreviewV2).
-const BuildingPreview = dynamic(() => import("./BuildingPreviewV2"), { ssr: false });
+const BuildingPreview = dynamic(() => import("./BuildingPreviewV2"), { ssr: false, loading: () => <BuildingLoadingOverlay /> });
 
 // ─── DEFAULT INSTALLATION SURFACE ─────────────────────────
 const DEFAULT_INSTALLATION_SURFACE = "Concrete";
@@ -298,6 +303,21 @@ function openingBoxes(list, wallLenFt) {
     const bottom = p.type === "window" || p.type === "vent" ? Number(item.sillFt) || 0 : 0;
     return { pos: item.posFt ?? spacing * slot - wallLenFt / 2, width: p.wFt, bottom, top: bottom + p.hFt };
   });
+}
+
+// True when a side-wall opening meets a building leg (legs every
+// LEG_SPACING_FT along the length, corners excluded). LEG_REACH_FT = half the
+// leg tube, so it agrees with the red leg marker in the 3D view (legGaps).
+const LEG_REACH_FT = 0.14;
+function openingMeetsLeg(list, idx, lengthFt) {
+  const box = openingBoxes(list, lengthFt)[idx];
+  if (!box) return false;
+  const bays = Math.max(1, Math.round(lengthFt / LEG_SPACING_FT));
+  for (let b = 1; b < bays; b++) {
+    const legFt = -lengthFt / 2 + (lengthFt * b) / bays;
+    if (Math.abs(legFt - box.pos) < box.width / 2 + LEG_REACH_FT) return true;
+  }
+  return false;
 }
 
 const sameHeight = (a, b) => a.bottom < b.top - 0.01 && b.bottom < a.top - 0.01;
@@ -661,7 +681,7 @@ function emptyAddZipDraft() {
 // the drawer overlays the panel exactly.
 const RIGHT_PANEL_WIDTH = "30%";
 
-export default function ConfiguratorView({ data: initialData }) {
+export default function ConfiguratorView({ data: initialData, openDesignId = null }) {
   // Prices and options. Reloaded when a tab is clicked (openTab below); the
   // customer's choices live in their own state and are kept.
   const [data, setData] = useState(initialData);
@@ -717,9 +737,21 @@ export default function ConfiguratorView({ data: initialData }) {
   const [roofStyleBasePriceResult, setRoofStyleBasePriceResult] = useState(null);
   const [legHeightPrice, setLegHeightPrice] = useState(0);
 
+  // ─── SAVED DESIGN STATE ───────────────────────────────────
+  const [currentDesign, setCurrentDesign] = useState(null); // the open metal_t_design row
+  const [pendingDesign, setPendingDesign] = useState(null); // config waiting to be applied
+  const [showSaveDesign, setShowSaveDesign] = useState(false);
+  const [showOpenDesign, setShowOpenDesign] = useState(false);
+  // True while the design from the page link (?design=) is being opened.
+  const [openingLink, setOpeningLink] = useState(openDesignId != null);
+  // Goes up each time a design is opened: re-runs the price checks below.
+  const [designOpenCount, setDesignOpenCount] = useState(0);
+  // True while an opened design settles, so automatic sizing leaves it alone.
+  const restoringDesignRef = useRef(false);
+
   // ─── ZIP CODE GATE STATE ──────────────────────────────────
   // The configurator content is locked until a valid US ZIP is confirmed.
-  const [showZipModal, setShowZipModal] = useState(true);
+  const [showZipModal, setShowZipModal] = useState(openDesignId == null);
   const [zipDraft, setZipDraft] = useState("");
   const [zipError, setZipError] = useState(null);
   const [zipSubmitting, setZipSubmitting] = useState(false);
@@ -1737,7 +1769,7 @@ export default function ConfiguratorView({ data: initialData }) {
   // "Truss Bow" has its own Commercial-only Extra Bows section (below).
   // "Wraparound Corner" is priced automatically from the lean-to corner wraps.
   // "Door Seal" is picked per roll-up door (Doors & Windows → Seal Options).
-  const HIDDEN_MATERIAL_FEATURES = new Set(["panel", "panels", "snow load", "other fees", "connection fee", "connection fees", "truss bow", "foam enclosure", "foam enclosure package", "wraparound corner", "door seal", "door seals"]);
+  const HIDDEN_MATERIAL_FEATURES = new Set(["panel", "panels", "snow load", "other fees", "connection fee", "connection fees", "truss bow", "foam enclosure", "foam enclosure package", "wraparound corner", "door seal", "door seals", "sidewall header bar"]);
   const materialSectionFeatures = useMemo(
     () => {
       const list = filteredOtherFeatures.filter((f) =>
@@ -1859,6 +1891,22 @@ export default function ConfiguratorView({ data: initialData }) {
   }, [doorSealFeature, options, selectedRegion]);
   // Charged amount for a placed roll-up's picked seal (0 when none / no row).
   const rollupSealPriceOf = useCallback((item) => Number(rollupSealPriceFor(item)) || 0, [rollupSealPriceFor]);
+  // Sidewall Header Bar — center section side walls only. Doors, windows and
+  // roll-ups need one when they meet a leg; frameouts always do.
+  // null = not needed, or no price row for this size.
+  const headerBarFeature = useMemo(
+    () => (features ?? []).find((f) => /^sidewall\s+header\s+bar$/i.test(String(f.name ?? "").trim())) ?? null,
+    [features]
+  );
+  const headerBarPriceFor = useCallback((wall, idx) => {
+    if (!headerBarFeature || (wall !== "left" && wall !== "right")) return null;
+    const list = doorWindowSelections[wall] ?? [];
+    const p = list[idx] ? parseOpening(list[idx]) : null;
+    if (!p) return null;
+    const isFrameout = p.type === "frameout" || p.type === "frame_out";
+    if (!isFrameout && !openingMeetsLeg(list, idx, length)) return null;
+    return lookupHeaderBarPrice({ options, featureId: headerBarFeature.feature_id, itemType: p.type, buildingWidth: width, openingWidth: p.wFt, regionId: selectedRegion?.region_id });
+  }, [headerBarFeature, doorWindowSelections, options, width, length, selectedRegion]);
   // "Connection Fee" — moved from Materials to the Others tab; same selector
   // and pricing as in Materials (radio options).
   const connectionFeeFeatures = useMemo(
@@ -2153,6 +2201,9 @@ export default function ConfiguratorView({ data: initialData }) {
     // Each item's price, plus the Easy Roller opener on roll-ups that have it.
     const itemPrice = (item) => (Number(item?.price) || 0) + (hasRollupOpener(item) ? easyOpenerPrice : 0) + rollupSealPriceOf(item);
     let total = Object.values(doorWindowSelections).flat().reduce((sum, item) => sum + itemPrice(item), 0);
+    for (const wall of ["left", "right"]) {
+      (doorWindowSelections[wall] ?? []).forEach((_, idx) => { total += headerBarPriceFor(wall, idx) ?? 0; });
+    }
     if (storageConfig) {
       for (const items of Object.values(storageOpenings)) {
         for (const item of items) total += itemPrice(item);
@@ -2167,7 +2218,7 @@ export default function ConfiguratorView({ data: initialData }) {
       }
     }
     return total;
-  }, [doorWindowSelections, leantos, storageOpenings, storageConfig, easyOpenerPrice, rollupSealPriceOf]);
+  }, [doorWindowSelections, leantos, storageOpenings, storageConfig, easyOpenerPrice, rollupSealPriceOf, headerBarPriceFor]);
 
   // Any roll-up door on the main walls, Center Storage or a lean-to.
   const hasRollupDoor = useMemo(() => {
@@ -2759,6 +2810,7 @@ export default function ConfiguratorView({ data: initialData }) {
   const estimate = useMemo(() => buildEstimate({
     rollupOpenerPrice: easyOpenerPrice,
     rollupSealPriceOf,
+    headerBarPriceOf: headerBarPriceFor,
     selectedStyle,
     width,
     length,
@@ -2780,7 +2832,7 @@ export default function ConfiguratorView({ data: initialData }) {
     wallPanelPrices,
     storageWallPrices,
     storageDepthFt: storageConfig?.depthFt ?? null,
-    sidingStyle: DEFAULT_SIDING_STYLE,
+    sidingStyle: sidingDirection === "vertical" ? "Vertical" : "Horizontal",
     jTrimSelection,
     colorGroups,
     colorOptions,
@@ -2833,7 +2885,7 @@ export default function ConfiguratorView({ data: initialData }) {
     panelUpgradeScope: showPanelUpgradeScope ? panelUpgradeScope : null,
     // Insulation areas (no price) — listed under the Insulation Material row.
     insulationAreaRows,
-  }), [selectedStyle, width, length, height, legHeightPrice, basePrice, roofStyleBasePrice, wallSelections, panelFeature, panelLocations, panelOptions, customWallRows, leantoCustomWalls, panelTypes, wallMode, wallPanelPrices, storageWallPrices, jTrimSelection, colorGroups, colorOptions, colorSelections, addOnItems, features, doorWindowSelections, storageOpenings, storageConfig, doorWindowItems, leantos, leantoBasePrices, leantoStyles, leantoUiOptions, leantoRoofPrices, leantoPitchPrices, leantoConnectionFees, leantoWrap, leantoWrapFees, selectedStyleId, selectedRegion, zipCode, zipCity, zipStateCode, subtotal, grandTotal, regionAdjustment, effectiveTaxRate, computedDepositAmount, computedDealerDiscount, customAdjustmentCalc, roofing, roofOverhang, roofOverhangUpcharge, roofPitch, roofPitchUpcharge, effectiveGutterPricing, rainGuttersSelection, guttersSelection, uiDownspoutCount, walls3d, snowLoadUpcharge, snowLoadRate, snowLoad, showPanelUpgradeScope, panelUpgradeScope, insulationAreaRows, isFreeStandingLeanto, effFrontHeight, loafingLowEave, rollupDoorColor, easyOpenerPrice, rollupSealPriceOf]);
+  }), [selectedStyle, width, length, height, legHeightPrice, basePrice, roofStyleBasePrice, wallSelections, panelFeature, panelLocations, panelOptions, customWallRows, leantoCustomWalls, panelTypes, wallMode, wallPanelPrices, storageWallPrices, sidingDirection, jTrimSelection, colorGroups, colorOptions, colorSelections, addOnItems, features, doorWindowSelections, storageOpenings, storageConfig, doorWindowItems, leantos, leantoBasePrices, leantoStyles, leantoUiOptions, leantoRoofPrices, leantoPitchPrices, leantoConnectionFees, leantoWrap, leantoWrapFees, selectedStyleId, selectedRegion, zipCode, zipCity, zipStateCode, subtotal, grandTotal, regionAdjustment, effectiveTaxRate, computedDepositAmount, computedDealerDiscount, customAdjustmentCalc, roofing, roofOverhang, roofOverhangUpcharge, roofPitch, roofPitchUpcharge, effectiveGutterPricing, rainGuttersSelection, guttersSelection, uiDownspoutCount, walls3d, snowLoadUpcharge, snowLoadRate, snowLoad, showPanelUpgradeScope, panelUpgradeScope, insulationAreaRows, isFreeStandingLeanto, effFrontHeight, loafingLowEave, rollupDoorColor, easyOpenerPrice, rollupSealPriceOf, headerBarPriceFor]);
 
   // ─── WALL PANEL INIT ─────────────────────────────────────
   const [wallSelectionsInited, setWallSelectionsInited] = useState(false);
@@ -2917,7 +2969,7 @@ export default function ConfiguratorView({ data: initialData }) {
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- re-run only when the resolved prices change
-  }, [bracketOptions, bracketFeature, anchorOptions, anchorFeature, updateAddOn]);
+  }, [bracketOptions, bracketFeature, anchorOptions, anchorFeature, updateAddOn, designOpenCount]);
 
   // Foam Enclosure: keep the checked add-on priced from the matching size band;
   // remove it (warning toast) when the building size has no price.
@@ -3007,7 +3059,7 @@ export default function ConfiguratorView({ data: initialData }) {
       syncAnchorPackage(surfaceItem);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [width, length]);
+  }, [width, length, designOpenCount]);
 
   // ─── ROOF OVERHANG MULTIPLIER (metal_s_feature_option) ─────
   // The overhang options carry a `multiplier` scoped by width/length bands
@@ -3099,20 +3151,17 @@ export default function ConfiguratorView({ data: initialData }) {
     updateAddOn(sidingFeature.feature_id, { featureId: sidingFeature.feature_id, featureName: sidingFeature.name, description: opt.name, price: Number(opt.price) });
   }, [sidingFeature, sidingOptionsAll, updateAddOn]);
 
-  // ─── SIDE WALL SIDING PANELS (Materials, top) ─────────────
-  // Shown only when a center wall is Enclosed. Commercial offers Vertical
+  // ─── SIDE WALL SIDING PANELS (Sides & Ends) ───────────
+  // Shown for every wall style except Open. Commercial offers Vertical
   // only; every other style lists Horizontal first and defaults to it.
-  const anyWallEnclosed = useMemo(
-    () => Object.values(walls3d ?? {}).some((v) => v === true || v === "enclosed"),
-    [walls3d]
-  );
+  const showSidingPanels = !!wallMode && wallMode !== "open";
   const sidingChoices = useMemo(() => {
     const isVert = (o) => String(o.name ?? "").toLowerCase().includes("vertical");
     if (isCommercialStyle) return sidingOptionsAll.filter(isVert);
     return [...sidingOptionsAll].sort((a, b) => Number(isVert(a)) - Number(isVert(b)));
   }, [sidingOptionsAll, isCommercialStyle]);
   useEffect(() => {
-    if (!anyWallEnclosed) {
+    if (!showSidingPanels) {
       // Hidden → no siding charge.
       if (sidingOptionId != null) changeSidingOption(null);
       return;
@@ -3121,7 +3170,7 @@ export default function ConfiguratorView({ data: initialData }) {
     const want = isCommercialStyle ? "vertical" : "horizontal";
     const def = sidingChoices.find((o) => String(o.name ?? "").toLowerCase().includes(want)) ?? sidingChoices[0];
     if (def) changeSidingOption(def.option_id);
-  }, [anyWallEnclosed, sidingChoices, sidingOptionId, isCommercialStyle, changeSidingOption]);
+  }, [showSidingPanels, sidingChoices, sidingOptionId, isCommercialStyle, changeSidingOption]);
 
   // ─── DOOR/WINDOW ADD/REMOVE (section-aware + constraints) ──
   // 3D drag/selection plumbing: posFt = feet from the wall's center along the
@@ -3358,7 +3407,7 @@ export default function ConfiguratorView({ data: initialData }) {
       });
       return next.some((lt, i) => lt !== prev[i]) ? next : prev;
     });
-  }, [customFrameoutPrice, doorWindowItems]);
+  }, [customFrameoutPrice, doorWindowItems, designOpenCount]);
 
   // Sizes offered in the panel: whole feet that fit this wall and have a price.
   const frameoutPanel = (() => {
@@ -3663,6 +3712,7 @@ export default function ConfiguratorView({ data: initialData }) {
   // or roofing changes, or when a lean-to is added or changes width.
   const sideLeantoKey = leantos.map((lt) => `${lt.side_key}:${lt.width_ft}`).join("|");
   useEffect(() => {
+    if (restoringDesignRef.current) return; // keep the saved lean-to sizes
     const rise = Number(normalizePitchName(roofPitch));
     if (!straightRoof || !roofPitch || !Number.isFinite(rise)) return;
     const isSide = (lt) => lt.side_key === "left" || lt.side_key === "right";
@@ -3708,6 +3758,152 @@ export default function ConfiguratorView({ data: initialData }) {
     !leantoSideKeys.has("front") && !leantoSideKeys.has("back")
   );
 
+  // ─── SAVE / OPEN DESIGN ──────────────────────────────────
+  // Every choice that makes up the building. A new choice added to the
+  // configurator must be added here and in the effect below.
+  const collectDesignConfig = () => ({
+    version: DESIGN_CONFIG_VERSION,
+    style: { styleId: selectedStyleId, width, length, height, roofExtension: roofExtensionSelection },
+    location: { zipCode, city: zipCity, stateCode: zipStateCode, regionId: selectedRegion?.region_id ?? null, snowLoad },
+    roof: { roofing, roofPitch, roofOverhang },
+    gutters: { gutters: guttersSelection, rainGutters: rainGuttersSelection, downspoutCount, uiDownspoutCount },
+    walls: { wallMode, wallSelections: pickedWallSelections, touchedWallIds: [...touchedWallIds], frontGableDefault, sidingOptionId, jTrimAdded },
+    openings: doorWindowSelections,
+    leantos: { items: leantos, options: leantoUiOptions },
+    storage: { added: storageAdded, location: storageLocation, depthFt: storageDepth, openings: storageOpenings },
+    colors: { selections: colorSelections },
+    materials: { addOns: addOnItems, panelUpgradeScope, insulationAreas },
+    sales: {
+      depositMode, depositAmount: customDepositAmount, depositPercentage: customDepositPercentage,
+      discountMode: dealerDiscountMode, discountAmount: dealerDiscountAmount, discountPercentage: dealerDiscountPercentage,
+      taxMode: salesTaxMode, customTaxPercentage, adjustments: customAdjustments,
+    },
+  });
+
+  const saveDesign = async (details, asCopy) => {
+    try {
+      const res = await saveDesignAction(JSON.parse(JSON.stringify({
+        designId: asCopy ? null : currentDesign?.design_id ?? null,
+        details,
+        building: {
+          styleId: selectedStyleId, styleName: selectedStyle?.name, width, length, height,
+          regionId: selectedRegion?.region_id ?? null, zipCode, city: zipCity, stateCode: zipStateCode,
+        },
+        totals: { subtotal: grandTotal, tax: computedSalesTaxAmount, total: adjustedSubtotal + computedSalesTaxAmount },
+        config: collectDesignConfig(),
+        estimate: { title: estimate.title, sections: estimate.sections, summary: estimate.summary },
+      })));
+      if (!res.ok) return res.message;
+      setCurrentDesign(res.design);
+      setShowSaveDesign(false);
+      toastSuccess("Design saved.");
+      return null;
+    } catch (err) {
+      console.error("Saving the design failed:", err);
+      return "Could not save the design. Please try again.";
+    }
+  };
+
+  const openSavedDesign = async (designId) => {
+    try {
+      const res = await getDesignAction(designId);
+      if (!res.ok) return res.message;
+      const { design, zip } = res;
+      if (design.config_version > DESIGN_CONFIG_VERSION) return "This design was saved with a newer version. Refresh the page and try again.";
+      if (!styles.some((s) => s.style_id === design.config.style.styleId)) return `The ${design.style_name} style is no longer available, so this design can't be opened.`;
+      if (!zip.ok) return `ZIP ${design.zip_code} is not in the ZIP list. Add it in Delivery Location, then open the design again.`;
+      // Changing the style resets the page to that style's defaults. The
+      // effect below then puts the saved choices back.
+      setCurrentDesign(design);
+      setPendingDesign(design.config);
+      setSelectedStyleId(design.config.style.styleId);
+      acceptZipLookupResult(zip);
+      setShowOpenDesign(false);
+      return null;
+    } catch (err) {
+      console.error("Opening the design failed:", err);
+      return "Could not open the design. Please try again.";
+    }
+  };
+
+  // Open the design from the page link once, on load. If that fails, say why
+  // and start with the ZIP window as usual.
+  useEffect(() => {
+    if (openDesignId == null) return;
+    openSavedDesign(openDesignId).then((message) => {
+      setOpeningLink(false);
+      if (!message) return;
+      toastError(message);
+      setShowZipModal(true);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- on load only
+  }, []);
+
+  // Keep this effect after every other effect: it runs last, so the saved
+  // choices win over the style defaults set in the same update.
+  useEffect(() => {
+    if (!pendingDesign) return;
+    const { style, roof, gutters, walls, openings, leantos: lean, storage, colors, materials, sales } = pendingDesign;
+    restoringDesignRef.current = true;
+    prevCenterHeightRef.current = style.height; // keep the saved lean-to heights
+    setWidth(style.width);
+    setLength(style.length);
+    setHeight(style.height);
+    setRoofExtensionSelection(style.roofExtension);
+    setRoofing(roof.roofing);
+    setRoofPitch(roof.roofPitch);
+    setRoofOverhang(roof.roofOverhang);
+    setGuttersSelection(gutters.gutters);
+    setRainGuttersSelection(gutters.rainGutters);
+    setDownspoutCount(gutters.downspoutCount);
+    setUiDownspoutCount(gutters.uiDownspoutCount);
+    setWallMode(walls.wallMode);
+    setWallSelections(walls.wallSelections);
+    setTouchedWallIds(new Set(walls.touchedWallIds));
+    setFrontGableDefault(walls.frontGableDefault);
+    setSidingOptionId(walls.sidingOptionId);
+    setJTrimAdded(walls.jTrimAdded);
+    setDoorWindowSelections(openings);
+    setLeantos(lean.items);
+    setLeantoUiOptions(lean.options);
+    setStorageAdded(storage.added);
+    setStorageLocation(storage.location);
+    setStorageDepth(storage.depthFt);
+    setStorageOpenings(storage.openings);
+    setColorSelections(colors.selections);
+    setAddOnItems(refreshAddOnPrices(materials.addOns, { features, options, rates }));
+    setPanelUpgradeScope(materials.panelUpgradeScope);
+    setInsulationAreas(materials.insulationAreas);
+    setDepositMode(sales.depositMode);
+    setCustomDepositAmount(sales.depositAmount);
+    setCustomDepositPercentage(sales.depositPercentage);
+    setDealerDiscountMode(sales.discountMode);
+    setDealerDiscountAmount(sales.discountAmount);
+    setDealerDiscountPercentage(sales.discountPercentage);
+    setSalesTaxMode(sales.taxMode);
+    setCustomTaxPercentage(sales.customTaxPercentage);
+    setCustomAdjustments(sales.adjustments);
+    // Start on the first tab with nothing selected.
+    setCollapsedLeantos({});
+    setStorageCollapsed(false);
+    setOpenColorCategory({});
+    setActiveSection("center");
+    setActiveWall("right");
+    setSelectedOpening(null);
+    setEditingItemIdx(null);
+    setCustomFrameout(null);
+    setConstraintWarning(null);
+    setRightPanelMode("building");
+    setDesignOpenCount((n) => n + 1);
+    setPendingDesign(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once per opened design
+  }, [pendingDesign]);
+
+  // The saved choices are on screen: automatic sizing works again.
+  useEffect(() => {
+    restoringDesignRef.current = false;
+  }, [designOpenCount]);
+
   // ─── RENDER ──────────────────────────────────────────────
   return (
     <div className="d-flex" style={{ height: "calc(100vh - 56px)", overflow: "hidden", margin: 0 }}>
@@ -3715,6 +3911,7 @@ export default function ConfiguratorView({ data: initialData }) {
       <div style={{ flex: "0 0 70%", position: "relative", background: "#f5f5f5", pointerEvents: zipLocked ? "none" : undefined, userSelect: zipLocked ? "none" : undefined }}>
         {/* 3D preview — BuildingPreviewV2, wired like ConfiguratorViewV2 */}
         <BuildingPreview
+          buildingKey={selectedStyleId}
           width={width} length={length} height={height}
           frontHeight={isFreeStandingLeanto ? effFrontHeight : loafingLowEave}
           roofStyle={roofStyle3d} roofPitch={roofPitchRatio} defaultRoofPitch={defaultRoofPitch}
@@ -3739,6 +3936,7 @@ export default function ConfiguratorView({ data: initialData }) {
           pdfTitle={`${selectedStyle?.name ?? "Building"} (${titleSize})`}
           showGrid={false}
         />
+        {openingLink && <BuildingLoadingOverlay label="Opening design…" />}
 
         </div>
 
@@ -3746,7 +3944,21 @@ export default function ConfiguratorView({ data: initialData }) {
       <div style={{ flex: `0 0 ${RIGHT_PANEL_WIDTH}`, display: "flex", flexDirection: "column", position: "relative", minWidth: 0, pointerEvents: zipLocked ? "none" : undefined, userSelect: zipLocked ? "none" : undefined }} className="psb-config-panel">
         {/* Fixed header */}
         <div className="p-3 border-bottom" style={{ flexShrink: 0 }}>
-          <div className="psb-config-title">{selectedStyle?.name} ({titleSize})</div>
+          <div className="d-flex align-items-start justify-content-between gap-2">
+            <div style={{ minWidth: 0 }}>
+              <div className="psb-config-title">{selectedStyle?.name} ({titleSize})</div>
+              {currentDesign && <div className="small text-muted text-truncate" title={currentDesign.design_name}>{currentDesign.design_name}</div>}
+            </div>
+            <div className="d-flex gap-2 flex-shrink-0">
+              <Button type="button" size="sm" variant="primary" onClick={() => setShowSaveDesign(true)} disabled={!zipUnlocked}>
+                <AppIcon icon="floppy-disk" className="me-1" /> Save
+              </Button>
+              {/* Works before a ZIP is entered: a saved design brings its own. */}
+              <Button type="button" size="sm" variant="secondary" style={{ pointerEvents: "auto" }} onClick={() => setShowOpenDesign(true)}>
+                <AppIcon icon="folder-open" className="me-1" /> Open
+              </Button>
+            </div>
+          </div>
           
           {/* Fixed location panel (above buttons) */}
           {/* Re-enabled while the configurator is locked so this panel is the
@@ -3756,9 +3968,9 @@ export default function ConfiguratorView({ data: initialData }) {
               <span className="psb-loc-eyebrow">
                 <AppIcon icon="truck" /> Deliver to
               </span>
-              <button type="button" className="psb-loc-change" onClick={reopenZipModal}>
-                <AppIcon icon="pen" /> {zipCode ? "Change" : "Enter ZIP"}
-              </button>
+              <Button type="button" size="sm" variant="secondary" onClick={reopenZipModal}>
+                <AppIcon icon="pen" className="me-1" /> {zipCode ? "Change" : "Enter ZIP"}
+              </Button>
             </div>
 
             {zipCode ? (
@@ -3801,9 +4013,9 @@ export default function ConfiguratorView({ data: initialData }) {
                 {(snowLoadStatus === "missing" || snowLoadStatus === "error") && (
                   <div className="psb-loc-note">
                     <span>{snowLoadStatus === "error" ? "Snow load lookup failed." : "No snow load on file."}</span>
-                    <button type="button" className="psb-loc-change" onClick={openSnowLoadModal}>
-                      <AppIcon icon="plus" /> Add Snow Load
-                    </button>
+                    <Button type="button" size="sm" variant="success" onClick={openSnowLoadModal}>
+                      <AppIcon icon="plus" className="me-1" /> Add Snow Load
+                    </Button>
                   </div>
                 )}
               </>
@@ -4240,15 +4452,39 @@ export default function ConfiguratorView({ data: initialData }) {
               </div>
             </>)}
 
+            {/* Side Wall Siding Panels — every wall style except Open (Commercial: Vertical only) */}
+            {showSidingPanels && sidingChoices.length > 0 && (<>
+              <SectionDivider />
+              <div className="mb-3">
+                <div className="fw-semibold mb-1">
+                  Side Wall Siding Panels:{" "}
+                  <span className="text-muted fw-normal">{sidingChoices.find((o) => o.option_id === sidingOptionId)?.name ?? ""}</span>
+                </div>
+                <div className="d-flex flex-column gap-1">
+                  {sidingChoices.map((o) => {
+                    const id = `siding-panel-${o.option_id}`;
+                    return (
+                      <div key={o.option_id} className="form-check d-flex align-items-center">
+                        <input className="form-check-input" type="radio" name="siding-panel" id={id}
+                          checked={sidingOptionId === o.option_id} onChange={() => changeSidingOption(o.option_id)}
+                          style={{ width: "1.25rem", height: "1.25rem", marginRight: "0.5rem", marginTop: 0, flexShrink: 0 }} />
+                        <label className="form-check-label" htmlFor={id}>{o.name}</label>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </>)}
+
             <SectionDivider />
             {/* Storage — center storage (UI only, not wired to pricing/3D yet) */}
             {!storageAdded ? (
               <div className="mb-3">
                 <div className="text-muted small mb-2">Center Storage: none</div>
-                <button type="button" className="btn btn-outline-dark rounded-pill w-100 fw-semibold"
+                <Button type="button" variant="success" className="w-100"
                   onClick={() => { setStorageAdded(true); setStorageCollapsed(false); setStorageLocation("none"); setStorageDepth(9); setStorageOpenings({ ...EMPTY_STORAGE_OPENINGS }); }}>
-                  Add Storage
-                </button>
+                  <AppIcon icon="plus" className="me-1" /> Add Storage
+                </Button>
               </div>
             ) : (
               <div className="mb-3 p-2 border rounded bg-light">
@@ -4259,10 +4495,10 @@ export default function ConfiguratorView({ data: initialData }) {
                     <AppIcon icon={storageCollapsed ? "chevron-down" : "chevron-up"} style={{ fontSize: 10 }} />
                     Center Storage: {storageLocation}, {storageDepth}&apos; Storage Depth
                   </div>
-                  <button className="btn btn-link btn-sm text-danger p-0"
+                  <Button type="button" size="sm" variant="danger"
                     onClick={() => { setStorageAdded(false); setStorageLocation("none"); setStorageCollapsed(false); setStorageDepth(9); setStorageOpenings({ ...EMPTY_STORAGE_OPENINGS }); }}>
                     Remove
-                  </button>
+                  </Button>
                 </div>
 
                 {!storageCollapsed && (
@@ -4365,7 +4601,7 @@ export default function ConfiguratorView({ data: initialData }) {
                       <AppIcon icon={isLtCollapsed ? "chevron-down" : "chevron-up"} style={{ fontSize: 10 }} />
                       {sideLabel} Lean-To
                     </div>
-                    <button className="btn btn-link btn-sm text-danger p-0" onClick={(e) => { e.stopPropagation(); removeLeanTo(lt.side_key); }}>Remove</button>
+                    <Button type="button" size="sm" variant="danger" onClick={(e) => { e.stopPropagation(); removeLeanTo(lt.side_key); }}>Remove</Button>
                   </div>
 
                   {!isLtCollapsed && (<>
@@ -4630,7 +4866,7 @@ export default function ConfiguratorView({ data: initialData }) {
                 <AppIcon icon="ban" className="mt-1 text-warning" />
                 <div>
                   <strong>Can&apos;t add:</strong> {constraintWarning}
-                  <button className="btn btn-link btn-sm p-0 ms-2 text-muted" onClick={() => setConstraintWarning(null)}>dismiss</button>
+                  <Button type="button" size="sm" variant="ghost" className="ms-2" onClick={() => setConstraintWarning(null)}>Dismiss</Button>
                 </div>
               </div>
             )}
@@ -4722,16 +4958,9 @@ export default function ConfiguratorView({ data: initialData }) {
                   const isExpanded = hasOptions && !collapsedItemKeys.has(itemKey);
                   // Roll-up on a center side wall that spans a leg (legs every
                   // LEG_SPACING_FT along the length, corners excluded).
-                  const hitsLeg = cornerOptions.length > 0 && activeSection === "center" && (activeWall === "left" || activeWall === "right") && (() => {
-                    const box = openingBoxes(currentWallItems, length)[idx];
-                    if (!box) return false;
-                    const bays = Math.max(1, Math.round(length / LEG_SPACING_FT));
-                    for (let b = 1; b < bays; b++) {
-                      const legFt = -length / 2 + (length * b) / bays;
-                      if (legFt > box.pos - box.width / 2 + 0.01 && legFt < box.pos + box.width / 2 - 0.01) return true;
-                    }
-                    return false;
-                  })();
+                  const hitsLeg = cornerOptions.length > 0 && activeSection === "center" && (activeWall === "left" || activeWall === "right")
+                    && openingMeetsLeg(currentWallItems, idx, length);
+                  const headerBarPrice = activeSection === "center" ? headerBarPriceFor(activeWall, idx) : null;
                   // An item that is no longer listed stays as the first choice.
                   const variants = isEditing
                     ? [...(isListed ? [] : [item]), ...doorWindowItems.filter(i => resolveOpeningType(i) === resolveOpeningType(item))]
@@ -4748,21 +4977,47 @@ export default function ConfiguratorView({ data: initialData }) {
                         {swingOptions.length > 0 && <span className="text-muted ms-1">· {doorSwingOf(item)}</span>}
                         {cornerOptions.length > 0 && <span className="text-muted ms-1">· {rollupCornersOf(item)}</span>}
                       </span>
-                      <div className="d-flex align-items-center gap-3">
+                      {/* Same icon buttons as the shared table's row actions. */}
+                      <div className="psb-ui-table-actions-stack flex-shrink-0">
                         {hasOptions && (
-                          <AppIcon icon={isExpanded ? "chevron-up" : "chevron-down"} className={isExpanded ? "text-primary" : "text-muted"} style={{ fontSize: 14, cursor: "pointer", padding: 2 }} title="Door options"
-                            onClick={(e) => { e.stopPropagation(); toggleItemOptions(itemKey); }} />
+                          <button type="button" className="table-actions-icon-btn action-color-view" title="Door options" aria-label="Door options" aria-expanded={isExpanded}
+                            onClick={(e) => { e.stopPropagation(); toggleItemOptions(itemKey); }}>
+                            <AppIcon icon={isExpanded ? "chevron-up" : "chevron-down"} />
+                          </button>
                         )}
-                        <AppIcon icon="pen" className={isEditing ? "text-primary" : "text-muted"} style={{ fontSize: 14, cursor: "pointer", padding: 2 }} onClick={() => {
+                        <button type="button" className="table-actions-icon-btn action-color-edit" title="Edit" aria-label="Edit" onClick={() => {
                           if (isCustomFrameout(item)) setCustomFrameout({ idx, width: dims.widthFt, height: dims.heightFt });
                           else setEditingItemIdx(isEditing ? null : idx);
-                        }} />
-                        <AppIcon icon="copy" className="text-muted" style={{ fontSize: 14, cursor: "pointer", padding: 2 }} onClick={() => duplicateItemOnWall(idx)} title="Duplicate" />
-                        <AppIcon icon="trash" className="text-danger" style={{ fontSize: 14, cursor: "pointer", padding: 2 }} onClick={(e) => { e.stopPropagation(); removeItemFromWall(idx); }} />
+                        }}>
+                          <AppIcon icon="pen" />
+                        </button>
+                        <button type="button" className="table-actions-icon-btn action-color-view" title="Duplicate" aria-label="Duplicate" onClick={() => duplicateItemOnWall(idx)}>
+                          <AppIcon icon="copy" />
+                        </button>
+                        <button type="button" className="table-actions-icon-btn action-color-delete" title="Remove" aria-label="Remove" onClick={(e) => { e.stopPropagation(); removeItemFromWall(idx); }}>
+                          <AppIcon icon="trash" />
+                        </button>
                       </div>
                     </div>
+                    {isEditing && variants.length > 0 && (
+                      <div className="ps-3 pe-2 py-2 border-start border-3 border-primary" style={{ background: "#f8f9fa" }}>
+                        <select className="form-select form-select-sm" value={item.item_id}
+                          onChange={(e) => {
+                            const variant = doorWindowItems.find(i => String(i.item_id) === e.target.value) ?? legacyDoorWindowItems.find(i => String(i.item_id) === e.target.value);
+                            if (variant) { replaceItemOnWall(idx, variant); setEditingItemIdx(null); }
+                          }}>
+                          {variants.map((v) => <option key={v.item_id} value={v.item_id}>{v.name} — ${v.price}</option>)}
+                        </select>
+                        {constraintWarning && (
+                          <div className="text-warning small mt-1"><AppIcon icon="ban" className="me-1" />{constraintWarning}</div>
+                        )}
+                      </div>
+                    )}
                     {notOffered && (
                       <div className="text-danger small ps-2">Not offered in this delivery region. Change or remove it.</div>
+                    )}
+                    {headerBarPrice > 0 && (
+                      <div className="text-danger small ps-2">Sidewall Header Bar: +{formatCurrency(headerBarPrice)}</div>
                     )}
                     {isExpanded && (
                       <div className="ps-3 py-2 border-start border-3 border-primary" style={{ background: "#f8f9fa", borderRadius: "0 0 4px 4px" }}>
@@ -4789,7 +5044,7 @@ export default function ConfiguratorView({ data: initialData }) {
                             <span className="form-check-label">{opt}</span>
                           </label>
                         ))}
-                        {hitsLeg && (
+                        {hitsLeg && !(headerBarPrice > 0) && (
                           <div className="text-danger small mt-2">Item intersects with building leg, a header for support may be required at an additional cost</div>
                         )}
                         <hr className="my-2" />
@@ -4820,20 +5075,6 @@ export default function ConfiguratorView({ data: initialData }) {
                           Roll Up Doors w/ Chain Hoist Require Service doors to be added to building
                         </div>
                         </>)}
-                      </div>
-                    )}
-                    {isEditing && variants.length > 0 && (
-                      <div className="ps-3 py-1" style={{ background: "#f8f9fa", borderRadius: "0 0 4px 4px" }}>
-                        <select className="form-select form-select-sm" value={item.item_id}
-                          onChange={(e) => {
-                            const variant = doorWindowItems.find(i => String(i.item_id) === e.target.value) ?? legacyDoorWindowItems.find(i => String(i.item_id) === e.target.value);
-                            if (variant) { replaceItemOnWall(idx, variant); setEditingItemIdx(null); }
-                          }}>
-                          {variants.map((v) => <option key={v.item_id} value={v.item_id}>{v.name} — ${v.price}</option>)}
-                        </select>
-                        {constraintWarning && (
-                          <div className="text-warning small mt-1"><AppIcon icon="ban" className="me-1" />{constraintWarning}</div>
-                        )}
                       </div>
                     )}
                   </div>
@@ -4922,29 +5163,6 @@ export default function ConfiguratorView({ data: initialData }) {
         {/* ─── TAB: MATERIALS (Add-Ons) ────────── */}
         {rightPanelMode === "materials" && (
           <div className="p-3">
-            {/* Side Wall Siding Panels — only when a wall is Enclosed (Commercial: Vertical only) */}
-            {anyWallEnclosed && sidingChoices.length > 0 && (<>
-              <div className="mb-3">
-                <div className="fw-semibold mb-1">
-                  Side Wall Siding Panels:{" "}
-                  <span className="text-muted fw-normal">{sidingChoices.find((o) => o.option_id === sidingOptionId)?.name ?? ""}</span>
-                </div>
-                <div className="d-flex flex-column gap-1">
-                  {sidingChoices.map((o) => {
-                    const id = `siding-panel-${o.option_id}`;
-                    return (
-                      <div key={o.option_id} className="form-check d-flex align-items-center">
-                        <input className="form-check-input" type="radio" name="siding-panel" id={id}
-                          checked={sidingOptionId === o.option_id} onChange={() => changeSidingOption(o.option_id)}
-                          style={{ width: "1.25rem", height: "1.25rem", marginRight: "0.5rem", marginTop: 0, flexShrink: 0 }} />
-                        <label className="form-check-label" htmlFor={id}>{o.name}</label>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-              {materialSectionFeatures.length > 0 && <SectionDivider />}
-            </>)}
             {materialSectionFeatures.length === 0 && <p className="text-muted small">No add-on features available for this style.</p>}
             {materialSectionFeatures.map((feat, idx) => (
               <div key={feat.feature_id}>
@@ -5375,6 +5593,11 @@ export default function ConfiguratorView({ data: initialData }) {
                     {formatCurrency(totalEstimate)}
                   </span>
                 </div>
+                {currentDesign && Math.abs(totalEstimate - Number(currentDesign.total_amount)) >= 0.01 && (
+                  <div className="small text-muted text-end mb-2">
+                    Saved price {formatCurrency(Number(currentDesign.total_amount))} on {formatDesignDate(currentDesign.updated_at)}
+                  </div>
+                )}
                 {showDepositBreakdown && (
                   <>
                     <div className="d-flex justify-content-between align-items-center">
@@ -5406,13 +5629,9 @@ export default function ConfiguratorView({ data: initialData }) {
               </>
             );
           })()}
-          <button
-            className="btn psb-config-cta w-100 fw-bold"
-            onClick={() => setShowEstimateDrawer(true)}
-            disabled={!zipUnlocked}
-          >
+          <Button type="button" variant="primary" className="w-100" onClick={() => setShowEstimateDrawer(true)} disabled={!zipUnlocked}>
             View Estimate Summary
-          </button>
+          </Button>
         </div>
       </div>
 
@@ -5425,6 +5644,23 @@ export default function ConfiguratorView({ data: initialData }) {
         hideZeroAmounts
         width={RIGHT_PANEL_WIDTH}
       />
+
+      {/* ═══ SAVE / OPEN DESIGN ═══ */}
+      {showSaveDesign && (
+        <SaveDesignModal
+          design={currentDesign}
+          defaultName={`${selectedStyle?.name ?? "Building"} ${titleSize}`}
+          onHide={() => setShowSaveDesign(false)}
+          onSave={saveDesign}
+        />
+      )}
+      {showOpenDesign && (
+        <OpenDesignModal
+          onHide={() => setShowOpenDesign(false)}
+          onOpen={openSavedDesign}
+          onDeleted={(id) => setCurrentDesign((cur) => (cur?.design_id === id ? null : cur))}
+        />
+      )}
 
       {/* ═══ ZIP GATE MODAL ═══ */}
       {/* Dismissible via the close button; while no ZIP is confirmed, closing
@@ -5475,23 +5711,18 @@ export default function ConfiguratorView({ data: initialData }) {
                 {zipError && <div className="invalid-feedback d-block">{zipError}</div>}
               </div>
 
-              <button
-                type="submit"
-                className="btn btn-dark w-100 py-2 fw-semibold"
-                disabled={zipSubmitting || zipDraft.length < 5}
-              >
+              <Button type="submit" variant="primary" className="w-100" loading={zipSubmitting} disabled={zipDraft.length < 5}>
                 {zipSubmitting ? "Looking up…" : "Continue"}
-              </button>
+              </Button>
               {zipNotFoundDigits && (
-                <button
-                  type="button"
-                  className="btn btn-outline-success w-100 py-2 fw-semibold mt-3"
-                  onClick={openAddZipModal}
-                  disabled={zipSubmitting}
-                >
+                <Button type="button" variant="success" className="w-100 mt-2" onClick={openAddZipModal} disabled={zipSubmitting}>
                   <AppIcon icon="plus" className="me-1" /> Add ZIP Code
-                </button>
+                </Button>
               )}
+              <Button type="button" variant="secondary" className="w-100 mt-2" disabled={zipSubmitting}
+                onClick={() => { setShowZipModal(false); setShowOpenDesign(true); }}>
+                <AppIcon icon="folder-open" className="me-1" /> Open a saved design
+              </Button>
             </form>
           </div>
         </div>
@@ -5606,41 +5837,21 @@ export default function ConfiguratorView({ data: initialData }) {
             <div className="d-flex justify-content-end gap-2 mt-3">
               {addZipStep === "confirm" ? (
                 <>
-                  <button
-                    type="button"
-                    className="btn btn-outline-secondary btn-sm"
-                    onClick={() => { setAddZipStep("form"); setAddZipError(null); }}
-                    disabled={addZipSaving}
-                  >
+                  <Button type="button" variant="secondary" onClick={() => { setAddZipStep("form"); setAddZipError(null); }} disabled={addZipSaving}>
                     Back to Edit
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-success btn-sm px-3"
-                    onClick={confirmAddZip}
-                    disabled={addZipSaving}
-                  >
+                  </Button>
+                  <Button type="button" variant="success" onClick={confirmAddZip} loading={addZipSaving}>
                     {addZipSaving ? "Saving…" : "Confirm & Add"}
-                  </button>
+                  </Button>
                 </>
               ) : (
                 <>
-                  <button
-                    type="button"
-                    className="btn btn-outline-secondary btn-sm"
-                    onClick={closeAddZipModal}
-                    disabled={addZipSaving}
-                  >
+                  <Button type="button" variant="secondary" onClick={closeAddZipModal} disabled={addZipSaving}>
                     Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-success btn-sm px-3"
-                    onClick={reviewAddZip}
-                    disabled={addZipSaving || addZipLookupLoading}
-                  >
+                  </Button>
+                  <Button type="button" variant="success" onClick={reviewAddZip} disabled={addZipSaving || addZipLookupLoading}>
                     Review &amp; Add
-                  </button>
+                  </Button>
                 </>
               )}
             </div>
@@ -5692,12 +5903,12 @@ export default function ConfiguratorView({ data: initialData }) {
               {snowLoadError && <div className="invalid-feedback d-block">{snowLoadError}</div>}
 
               <div className="d-flex justify-content-end gap-2 mt-3">
-                <button type="button" className="btn btn-outline-secondary btn-sm" onClick={closeSnowLoadModal} disabled={snowLoadSaving}>
+                <Button type="button" variant="secondary" onClick={closeSnowLoadModal} disabled={snowLoadSaving}>
                   Cancel
-                </button>
-                <button type="submit" className="btn btn-success btn-sm px-3" disabled={snowLoadSaving || snowLoadDraft === ""}>
+                </Button>
+                <Button type="submit" variant="primary" loading={snowLoadSaving} disabled={snowLoadDraft === ""}>
                   {snowLoadSaving ? "Saving…" : "Save Snow Load"}
-                </button>
+                </Button>
               </div>
             </form>
           </div>
@@ -5953,11 +6164,11 @@ function FeatureSelector({ feature, rates, options, framings = [], addOnItems, u
   }
   switch (feature.pricing_type) {
     case "RATE":
-      return <RateSelector feature={displayFeature} rates={rates} onUpdate={onUpdate} />;
+      return <RateSelector feature={displayFeature} rates={rates} onUpdate={onUpdate} item={addOnItems?.[feature.feature_id]} />;
     case "FIXED":
       return <FixedSelector feature={displayFeature} options={options} onUpdate={onUpdate} addOnItems={addOnItems} />;
     case "PER_WALL":
-      return <PerWallSelector feature={displayFeature} rates={rates} onUpdate={onUpdate} buildingWidth={width} buildingLength={length} />;
+      return <PerWallSelector feature={displayFeature} rates={rates} onUpdate={onUpdate} buildingWidth={width} buildingLength={length} item={addOnItems?.[feature.feature_id]} />;
     default:
       return null;
   }
@@ -6010,8 +6221,8 @@ function CustomAdjustmentsSection({ types = [], rows, setRows, calc }) {
           <div key={row.key} className="border rounded-3 p-3 mb-2">
             <div className="d-flex justify-content-between align-items-center mb-1">
               <label className="small text-muted mb-0" htmlFor={`${id}-type`}>Custom Item Type</label>
-              <button type="button" className="btn btn-sm btn-link text-muted p-0" title="Remove" onClick={() => remove(row.key)}>
-                <AppIcon icon="trash-can" />
+              <button type="button" className="table-actions-icon-btn action-color-delete" title="Remove" aria-label="Remove" onClick={() => remove(row.key)}>
+                <AppIcon icon="trash" />
               </button>
             </div>
             <select id={`${id}-type`} className="form-select form-select-sm mb-2" value={row.optionId}
@@ -6059,10 +6270,9 @@ function CustomAdjustmentsSection({ types = [], rows, setRows, calc }) {
         );
       })}
 
-      <button type="button" className="btn btn-sm w-100 d-flex align-items-center gap-2 border rounded-pill px-3 py-2 text-start"
-        onClick={add} disabled={types.length === 0}>
-        <AppIcon icon="plus" /> Add a custom Adjustment
-      </button>
+      <Button type="button" variant="success" className="w-100" onClick={add} disabled={types.length === 0}>
+        <AppIcon icon="plus" className="me-1" /> Add a custom Adjustment
+      </Button>
       {types.length === 0 && (
         <div className="small text-muted mt-1">No custom adjustment types are set up in Master Data Config.</div>
       )}
@@ -6329,11 +6539,12 @@ function MultiFixedSelector({ feature, options: allOptions, addOnItems, updateAd
 
 // ─── RATE SELECTOR ─────────────────────────────────────────
 
-function RateSelector({ feature, rates, onUpdate }) {
+function RateSelector({ feature, rates, onUpdate, item }) {
   const fId = feature.feature_id;
   const rateRow = rates.find((r) => r.feature_id === fId);
-  const [enabled, setEnabled] = useState(false);
-  const [measurement, setMeasurement] = useState("");
+  // Start from the stored choice ("20 linear ft × …").
+  const [enabled, setEnabled] = useState(!!item);
+  const [measurement, setMeasurement] = useState(() => (item ? String(parseFloat(item.description) || "") : ""));
   const unitLabel = rateRow?.unit === "sqft" ? "sq ft" : "linear ft";
 
   const handleChange = (en, val) => {
@@ -6413,10 +6624,14 @@ function FixedSelector({ feature, options: allOptions, onUpdate, addOnItems }) {
 
 // ─── PER-WALL SELECTOR ────────────────────────────────────
 
-function PerWallSelector({ feature, rates, onUpdate, buildingWidth, buildingLength }) {
+function PerWallSelector({ feature, rates, onUpdate, buildingWidth, buildingLength, item }) {
   const fId = feature.feature_id;
   const rateRow = rates.find((r) => r.feature_id === fId);
-  const [selected, setSelected] = useState({ roof: false, left: false, right: false, front: false, back: false });
+  // Start from the stored choice ("roof, left").
+  const [selected, setSelected] = useState(() => {
+    const saved = String(item?.description ?? "").split(", ");
+    return Object.fromEntries(["roof", "left", "right", "front", "back"].map((wall) => [wall, saved.includes(wall)]));
+  });
 
   const calcPrice = (sel) => {
     if (!rateRow) return 0;
